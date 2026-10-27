@@ -1,0 +1,6 @@
+{
+  "name": "WarehouseWatch",
+  "description": "Real-time Amazon warehouse job listings monitor with automated background checks, custom filters, push notifications, and Telegram alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

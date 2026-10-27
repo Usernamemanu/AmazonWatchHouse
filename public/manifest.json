@@ -1,0 +1,16 @@
+{
+  "short_name": "WarehouseWatch",
+  "name": "WarehouseWatch - Amazon Warehouse Job Monitor",
+  "icons": [
+    {
+      "src": "/icon-192.svg",
+      "type": "image/svg+xml",
+      "sizes": "192x192 512x512"
+    }
+  ],
+  "start_url": "/",
+  "background_color": "#090d16",
+  "theme_color": "#ff9900",
+  "display": "standalone",
+  "orientation": "portrait"
+}
