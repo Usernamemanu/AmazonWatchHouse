@@ -8,9 +8,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
+  loadAllJobsByCountry,
   loadJobs,
   saveJobs,
   loadSettings,
+  getSanitizedClientSettings,
   saveSettings,
   loadSavedSearches,
   saveSavedSearches,
@@ -21,21 +23,30 @@ import {
   startBackgroundScheduler,
   getRecentAlertEvents,
   clearAlertEvents,
+  testEndpointConnection,
 } from './server/checker';
 import { sendTelegramMessage } from './server/telegram';
-import { SavedSearch } from './src/types/job';
+import { CountryCode, SavedSearch, JobUserStatus } from './src/types/job';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function resolveCountry(req: Request): CountryCode {
+  const q = (req.query.country || req.body?.country || req.body?.countryCode) as string | undefined;
+  if (q === 'GB' || q === 'US' || q === 'IN') {
+    return q;
+  }
+  return loadSettings().selectedCountry || 'GB';
+}
 
 async function startAppServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json());
+  app.use(express.json({ limit: '2mb' }));
 
   // Initialize storage & background checker on startup
-  loadJobs();
+  loadAllJobsByCountry();
   loadSettings();
   loadSavedSearches();
   startBackgroundScheduler();
@@ -44,14 +55,16 @@ async function startAppServer() {
   // API ROUTES
   // =========================================================================
 
-  // 1. Get active jobs for Dashboard
-  app.get('/api/jobs', (_req: Request, res: Response) => {
+  // 1. Get active jobs for Dashboard (filtered by country)
+  app.get('/api/jobs', (req: Request, res: Response) => {
     try {
-      const allJobs = loadJobs();
+      const country = resolveCountry(req);
+      const allJobs = loadJobs(country);
       const activeJobs = allJobs.filter(j => !j.isFilled);
-      const settings = loadSettings();
+      const settings = getSanitizedClientSettings();
       res.json({
         success: true,
+        countryCode: country,
         jobs: activeJobs,
         totalActive: activeJobs.length,
         totalHistorical: allJobs.length,
@@ -65,13 +78,15 @@ async function startAppServer() {
     }
   });
 
-  // 2. Get all jobs (including filled/expired) for History page
-  app.get('/api/history', (_req: Request, res: Response) => {
+  // 2. Get all jobs (including filled/expired) for History Archive
+  app.get('/api/history', (req: Request, res: Response) => {
     try {
-      const allJobs = loadJobs();
-      const settings = loadSettings();
+      const country = resolveCountry(req);
+      const allJobs = loadJobs(country);
+      const settings = getSanitizedClientSettings();
       res.json({
         success: true,
+        countryCode: country,
         jobs: allJobs,
         total: allJobs.length,
         activeCount: allJobs.filter(j => !j.isFilled).length,
@@ -83,10 +98,30 @@ async function startAppServer() {
     }
   });
 
-  // 3. Trigger manual "Check Now"
-  app.post('/api/check', async (_req: Request, res: Response) => {
+  // 3. Update job userStatus ('none' | 'favourite' | 'applied' | 'not_interested')
+  app.post('/api/jobs/:id/status', (req: Request, res: Response) => {
     try {
-      const result = await executeCheck(true);
+      const { id } = req.params;
+      const country = resolveCountry(req);
+      const status = (req.body.status || 'none') as JobUserStatus;
+      const jobs = loadJobs(country);
+      const updated = jobs.map(j => (j.id === id ? { ...j, userStatus: status } : j));
+      saveJobs(updated, country);
+      res.json({
+        success: true,
+        jobs: updated.filter(j => !j.isFilled),
+        allJobs: updated,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 4. Trigger manual "Check Now"
+  app.post('/api/check', async (req: Request, res: Response) => {
+    try {
+      const country = resolveCountry(req);
+      const result = await executeCheck(true, country);
       res.json({
         success: true,
         result,
@@ -96,25 +131,27 @@ async function startAppServer() {
     }
   });
 
-  // 4. Simulate a newly discovered job (Instant test for user alerts)
-  app.post('/api/simulate-job', async (_req: Request, res: Response) => {
+  // 5. Simulate a newly discovered job (Demo Mode only)
+  app.post('/api/simulate-job', async (req: Request, res: Response) => {
     try {
-      const newJob = await simulateNewJobPosting();
+      const country = resolveCountry(req);
+      const newJob = await simulateNewJobPosting(country);
       res.json({
         success: true,
         job: newJob,
-        message: `Simulated job ${newJob.id} created!`,
+        message: `Simulated ${country} job ${newJob.id} created!`,
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 5. Mark jobs as seen (removes "isNew" badge)
+  // 6. Mark jobs as viewed (removes "isNew" badge for that country)
   app.post('/api/mark-viewed', (req: Request, res: Response) => {
     try {
+      const country = resolveCountry(req);
       const { jobIds } = req.body;
-      const allJobs = loadJobs();
+      const allJobs = loadJobs(country);
       let updatedCount = 0;
 
       const updated = allJobs.map(j => {
@@ -128,7 +165,7 @@ async function startAppServer() {
       });
 
       if (updatedCount > 0) {
-        saveJobs(updated);
+        saveJobs(updated, country);
       }
 
       res.json({ success: true, updatedCount });
@@ -137,10 +174,10 @@ async function startAppServer() {
     }
   });
 
-  // 6. Settings endpoints
+  // 7. Settings endpoints (Telegram bot token is always masked in responses)
   app.get('/api/settings', (_req: Request, res: Response) => {
     try {
-      const settings = loadSettings();
+      const settings = getSanitizedClientSettings();
       res.json({ success: true, settings });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -150,50 +187,65 @@ async function startAppServer() {
   app.post('/api/settings', (req: Request, res: Response) => {
     try {
       const incoming = req.body;
-      const existing = loadSettings();
-      const updated = {
-        ...existing,
-        ...incoming,
-        checkIntervalMinutes: Math.max(5, Number(incoming.checkIntervalMinutes) || 10),
-      };
-
-      saveSettings(updated);
-      startBackgroundScheduler(); // restart timer with new interval or status
-
-      res.json({ success: true, settings: updated });
+      saveSettings(incoming);
+      startBackgroundScheduler();
+      res.json({ success: true, settings: getSanitizedClientSettings() });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 7. Test Telegram connection
+  // 8. Test country JSON endpoint connection and mapping
+  app.post('/api/test-endpoint', async (req: Request, res: Response) => {
+    try {
+      const country = resolveCountry(req);
+      const { sourceUrl, customHeaders } = req.body;
+      if (!sourceUrl) {
+        return res.status(400).json({ success: false, error: 'Endpoint URL is required' });
+      }
+      const testResult = await testEndpointConnection(country, sourceUrl, customHeaders || {});
+      res.json({ success: true, testResult });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 9. Test Telegram connection (uses stored backend token if input is masked/omitted)
   app.post('/api/test-telegram', async (req: Request, res: Response) => {
     try {
-      const { botToken, chatId } = req.body;
-      if (!botToken || !chatId) {
+      const stored = loadSettings();
+      const rawInputToken = (req.body.botToken || '').trim();
+      const effectiveToken =
+        rawInputToken && !rawInputToken.startsWith('••••')
+          ? rawInputToken
+          : stored.telegramBotToken || '';
+      const chatId = (req.body.chatId || stored.telegramChatId || '').trim();
+
+      if (!effectiveToken || !chatId) {
         return res.status(400).json({
           success: false,
-          error: 'Please enter both Telegram Bot Token and Chat ID to test.',
+          error: 'Please enter both a Telegram Bot Token and Chat ID to test.',
         });
       }
 
-      const text = `🔔 *WarehouseWatch Test Notification*\n━━━━━━━━━━━━━━━━━━━\n\nYour Telegram alerts are successfully linked and ready! You will receive instant notifications when new Amazon warehouse jobs are detected.\n\n⏱️ _Tested at: ${new Date().toLocaleTimeString()}_`;
-      const result = await sendTelegramMessage({ botToken, chatId }, text, 'Markdown');
+      const text = `🔔 *WarehouseWatch Test Notification*\n━━━━━━━━━━━━━━━━━━━\n\nYour Telegram alerts are linked and ready for *${stored.selectedCountry}* warehouse listings!\n\n⏱️ _Tested at: ${new Date().toLocaleTimeString()}_`;
+      const result = await sendTelegramMessage({ botToken: effectiveToken, chatId }, text, 'Markdown');
 
       if (!result.success) {
         return res.status(400).json({ success: false, error: result.error });
       }
 
-      res.json({ success: true, message: 'Test message sent successfully to Telegram!' });
+      res.json({ success: true, message: 'Test message sent to Telegram!' });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 8. Saved searches
-  app.get('/api/saved-searches', (_req: Request, res: Response) => {
+  // 10. Saved searches (per country)
+  app.get('/api/saved-searches', (req: Request, res: Response) => {
     try {
-      const searches = loadSavedSearches();
+      const country = req.query.country as CountryCode | undefined;
+      const searches = loadSavedSearches(country);
       res.json({ success: true, searches });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -202,14 +254,16 @@ async function startAppServer() {
 
   app.post('/api/saved-searches', (req: Request, res: Response) => {
     try {
-      const { name, filters, alertEnabled } = req.body;
+      const country = resolveCountry(req);
+      const { name, filters, alertEnabled, channels, priority, quietHours } = req.body;
       if (!name || !name.trim()) {
         return res.status(400).json({ success: false, error: 'Search name is required' });
       }
 
-      const searches = loadSavedSearches();
+      const allSearches = loadSavedSearches();
       const newSearch: SavedSearch = {
         id: `search-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        countryCode: country,
         name: name.trim(),
         filters: filters || {
           keyword: '',
@@ -219,13 +273,36 @@ async function startAppServer() {
           onlyNew: false,
         },
         alertEnabled: alertEnabled ?? true,
+        channels: Array.isArray(channels) && channels.length > 0 ? channels : ['in_app', 'browser_push'],
+        priority: priority === 'daily_digest' ? 'daily_digest' : 'instant',
+        quietHours: quietHours || { enabled: true, startTime: '22:00', endTime: '07:00' },
         createdAt: new Date().toISOString(),
       };
 
-      const updated = [newSearch, ...searches];
-      saveSavedSearches(updated);
+      const updatedAll = [newSearch, ...allSearches];
+      saveSavedSearches(updatedAll);
 
-      res.json({ success: true, search: newSearch, searches: updated });
+      res.json({
+        success: true,
+        search: newSearch,
+        searches: updatedAll.filter(s => s.countryCode === country),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.patch('/api/saved-searches/:id', (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const country = resolveCountry(req);
+      const allSearches = loadSavedSearches();
+      const updatedAll = allSearches.map(s => (s.id === id ? { ...s, ...req.body } : s));
+      saveSavedSearches(updatedAll);
+      res.json({
+        success: true,
+        searches: updatedAll.filter(s => s.countryCode === country),
+      });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -234,19 +311,63 @@ async function startAppServer() {
   app.delete('/api/saved-searches/:id', (req: Request, res: Response) => {
     try {
       const { id } = req.params;
-      const searches = loadSavedSearches();
-      const filtered = searches.filter(s => s.id !== id);
-      saveSavedSearches(filtered);
-      res.json({ success: true, searches: filtered });
+      const country = resolveCountry(req);
+      const allSearches = loadSavedSearches();
+      const filteredAll = allSearches.filter(s => s.id !== id);
+      saveSavedSearches(filteredAll);
+      res.json({
+        success: true,
+        searches: filteredAll.filter(s => s.countryCode === country),
+      });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 9. Alert events
-  app.get('/api/alerts', (_req: Request, res: Response) => {
+  // 11. Backup Export & Import (Settings + Saved Searches as JSON)
+  app.get('/api/backup', (_req: Request, res: Response) => {
     try {
-      res.json({ success: true, alerts: getRecentAlertEvents() });
+      const settings = getSanitizedClientSettings();
+      const savedSearches = loadSavedSearches();
+      res.json({
+        success: true,
+        backup: {
+          version: '2.0',
+          exportedAt: new Date().toISOString(),
+          settings,
+          savedSearches,
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/backup/restore', (req: Request, res: Response) => {
+    try {
+      const { settings, savedSearches } = req.body;
+      if (settings && typeof settings === 'object') {
+        saveSettings(settings);
+      }
+      if (Array.isArray(savedSearches)) {
+        saveSavedSearches(savedSearches);
+      }
+      startBackgroundScheduler();
+      res.json({
+        success: true,
+        settings: getSanitizedClientSettings(),
+        searches: loadSavedSearches(loadSettings().selectedCountry),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 12. Alert events
+  app.get('/api/alerts', (req: Request, res: Response) => {
+    try {
+      const country = req.query.country as CountryCode | undefined;
+      res.json({ success: true, alerts: getRecentAlertEvents(country) });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }

@@ -1,22 +1,18 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
+ *
  * ============================================================================
  * WAREHOUSE WATCH - JOB MAPPING LAYER
  * ============================================================================
- * 
- * This file transforms raw JSON returned from your external jobs endpoint into
- * the standardized Job model used throughout WarehouseWatch.
- * 
- * --- HOW TO CUSTOMIZE THIS FOR YOUR ENDPOINT ---
- * 1. Open browser DevTools on hiring.amazon.com or amazon.jobs
- * 2. Look at the Network tab (Fetch/XHR) to see the JSON payload returned.
- * 3. Inspect the field names (e.g. item.job_title vs item.title vs item.requisitionId).
- * 4. Update the `mapRawJobToStandard` function below.
+ *
+ * Converts raw JSON returned from your external jobs endpoint into the
+ * standardized Job model used throughout WarehouseWatch, localized for the
+ * selected country (United Kingdom, United States, India, etc.).
  */
 
-import { Job, ShiftType } from '../types/job';
+import { CountryCode, Job, ShiftType } from '../types/job';
+import { getCountryConfig, formatPayForCountry } from '../config/countries';
 
 /**
  * Normalizes shift type strings (e.g. "Full-time", "FT", "Seasonal", "Part-Time")
@@ -26,7 +22,7 @@ export function normalizeShiftType(rawShift?: string): ShiftType {
   if (!rawShift) return 'full-time';
   const lower = rawShift.toLowerCase();
 
-  if (lower.includes('season') || lower.includes('temp')) {
+  if (lower.includes('season') || lower.includes('temp') || lower.includes('festive') || lower.includes('peak')) {
     return 'seasonal';
   }
   if (lower.includes('part') || lower.includes('pt') || lower.includes('reduced')) {
@@ -39,7 +35,7 @@ export function normalizeShiftType(rawShift?: string): ShiftType {
 }
 
 /**
- * Extracts a numeric pay rate from strings like "$21.50/hr", "20.00", "Up to $22.50"
+ * Extracts a numeric pay rate from strings like "$21.50/hr", "£14.80", "₹24,500", "20.00"
  */
 export function extractPayNumber(rawPay?: string | number): number {
   if (typeof rawPay === 'number') {
@@ -47,8 +43,7 @@ export function extractPayNumber(rawPay?: string | number): number {
   }
   if (!rawPay) return 0;
 
-  // Extract first floating-point number found in text
-  const match = rawPay.replace(/,/g, '').match(/(\d+(?:\.\d{1,2})?)/);
+  const match = String(rawPay).replace(/,/g, '').match(/(\d+(?:\.\d{1,2})?)/);
   if (match) {
     return parseFloat(match[1]);
   }
@@ -56,25 +51,39 @@ export function extractPayNumber(rawPay?: string | number): number {
 }
 
 /**
- * Extracts warehouse code (e.g., "ONT8", "JFK8", "LCY2", "EWR4") from title or location
+ * Extracts warehouse code (e.g., "ONT8", "LCY2", "DSA6", "EUKA", "BLR5") from title or location
  */
-export function extractWarehouseCode(title?: string, location?: string, rawCode?: string): string {
+export function extractWarehouseCode(
+  title?: string,
+  location?: string,
+  rawCode?: string,
+  countryCode?: CountryCode
+): string {
   if (rawCode) return rawCode.toUpperCase().trim();
   const text = `${title || ''} ${location || ''}`;
-  // Amazon warehouse codes are typically 3-4 letters followed by 1-2 numbers (e.g. ONT8, BFI4, EWR9, BHX4)
-  const match = text.match(/\b([A-Z]{3,4}\d{1,2})\b/);
+
+  if (countryCode) {
+    const cfg = getCountryConfig(countryCode);
+    const countryRegex = new RegExp(cfg.facilityCodePattern);
+    const m = text.match(countryRegex);
+    if (m) return m[1];
+  }
+
+  // Fallback universal Amazon warehouse code pattern (3-4 uppercase letters + 1-2 digits or EUK+)
+  const match = text.match(/\b(EUK[A-Z]|[A-Z]{3,4}\d{1,2})\b/);
   return match ? match[1] : '';
 }
 
 /**
  * CORE MAPPING FUNCTION:
  * Converts any raw job object into the standard WarehouseWatch Job format.
- * 
+ *
  * >>> EDIT THE FIELDS BELOW TO MATCH YOUR SOURCE JSON <<<
  */
-export function mapRawJobToStandard(raw: any): Job {
+export function mapRawJobToStandard(raw: any, countryCode: CountryCode = 'US'): Job {
+  const cfg = getCountryConfig(countryCode);
+
   // 1. EXTRACT UNIQUE ID
-  // Real Amazon APIs may use requisitionId, job_id, id, requisition_number, or jobId
   const id = String(
     raw.id ||
     raw.job_id ||
@@ -86,7 +95,6 @@ export function mapRawJobToStandard(raw: any): Job {
   );
 
   // 2. EXTRACT TITLE
-  // Real Amazon APIs use title, job_title, normalizedTitle, or posting_title
   const title = String(
     raw.title ||
     raw.job_title ||
@@ -96,20 +104,18 @@ export function mapRawJobToStandard(raw: any): Job {
   );
 
   // 3. EXTRACT LOCATION
-  // Can be a string or nested object like { city: "Ontario", state: "CA" } or raw.location.city
   let locationStr = 'Location Unspecified';
   if (typeof raw.location === 'string' && raw.location.trim()) {
     locationStr = raw.location;
   } else if (raw.location && typeof raw.location === 'object') {
-    const parts = [raw.location.city, raw.location.state || raw.location.country]
-      .filter(Boolean);
+    const parts = [raw.location.city, raw.location.state || raw.location.country].filter(Boolean);
     locationStr = parts.join(', ') || 'Warehouse Fulfillment Center';
   } else if (raw.city || raw.city_state) {
     locationStr = [raw.city, raw.state || raw.postal_code].filter(Boolean).join(', ');
   }
 
-  // 4. EXTRACT POSTAL / ZIP CODE
-  const postalCode = raw.postalCode || raw.postal_code || raw.zip || raw.zipCode || '';
+  // 4. EXTRACT POSTAL / PIN / ZIP CODE
+  const postalCode = raw.postalCode || raw.postal_code || raw.zip || raw.zipCode || raw.pinCode || '';
 
   // 5. EXTRACT SHIFT TYPE
   const rawShift = raw.shiftType || raw.schedule_type || raw.job_schedule_type || raw.employment_type || raw.shift || '';
@@ -121,10 +127,14 @@ export function mapRawJobToStandard(raw: any): Job {
   if (raw.payRate || raw.pay || raw.wage || raw.hourly_rate || raw.salary) {
     const p = raw.payRate || raw.pay || raw.wage || raw.hourly_rate || raw.salary;
     payNum = extractPayNumber(p);
-    payStr = typeof p === 'string' && p.includes('$') ? p : `$${payNum.toFixed(2)}/hr`;
-  } else if (raw.minPay || raw.base_pay) {
-    payNum = extractPayNumber(raw.minPay || raw.base_pay);
-    payStr = `$${payNum.toFixed(2)}/hr`;
+    if (typeof p === 'string' && (p.includes('$') || p.includes('£') || p.includes('₹'))) {
+      payStr = p;
+    } else {
+      payStr = formatPayForCountry(payNum, countryCode);
+    }
+  } else if (raw.minPay || raw.base_pay || raw.payAmount) {
+    payNum = extractPayNumber(raw.minPay || raw.base_pay || raw.payAmount);
+    payStr = formatPayForCountry(payNum, countryCode);
   }
 
   // 7. EXTRACT URL
@@ -133,45 +143,65 @@ export function mapRawJobToStandard(raw: any): Job {
     url = `https://www.amazon.jobs${raw.job_path.startsWith('/') ? '' : '/'}${raw.job_path}`;
   }
   if (!url) {
-    url = `https://hiring.amazon.com/app#/jobDetail?jobId=${id}`;
+    url = `${cfg.applyBaseUrl}${id}`;
   }
 
-  // 8. EXTRACT DATES
+  // 8. EXTRACT DATES & DISTANCE
   const dateFound = raw.dateFound || raw.posted_date || raw.postedDate || raw.created_at || new Date().toISOString();
   const lastSeen = raw.lastSeen || new Date().toISOString();
   const isFilled = Boolean(raw.isFilled || raw.status === 'filled' || raw.status === 'closed');
+  const distanceMiles = typeof raw.distanceMiles === 'number'
+    ? raw.distanceMiles
+    : typeof raw.distance === 'number'
+    ? raw.distance
+    : Number((Math.abs(hashCode(id) % 180) / 10 + 1.5).toFixed(1));
 
   // 9. EXTRA DETAILS
-  const warehouseCode = raw.warehouseCode || extractWarehouseCode(title, locationStr, raw.facility);
+  const warehouseCode = raw.warehouseCode || extractWarehouseCode(title, locationStr, raw.facility, countryCode);
   const scheduleSummary = raw.scheduleSummary || raw.shift_description || raw.schedule || '';
   const descriptionSnippet = raw.descriptionSnippet || raw.description || raw.short_description || '';
 
-  // Return standard job
   return {
     id,
+    countryCode: raw.countryCode || countryCode,
     title,
     location: locationStr,
     postalCode: postalCode ? String(postalCode) : undefined,
+    distanceMiles,
     shiftType,
+    LocalShiftName: raw.LocalShiftName || (typeof rawShift === 'string' && rawShift ? rawShift : undefined),
     pay: payStr || 'Competitive / See listing',
+    payAmount: payNum,
     payPerHour: payNum,
+    payUnit: raw.payUnit || cfg.payUnit,
+    currencySymbol: raw.currencySymbol || cfg.currencySymbol,
     url,
     dateFound,
     lastSeen,
     isFilled,
+    isNew: raw.isNew,
+    userStatus: raw.userStatus || 'none',
     warehouseCode: warehouseCode || undefined,
     scheduleSummary: scheduleSummary || undefined,
     descriptionSnippet: descriptionSnippet ? String(descriptionSnippet).slice(0, 160) : undefined,
-    tags: Array.isArray(raw.tags) ? raw.tags : []
+    tags: Array.isArray(raw.tags) ? raw.tags : [],
   };
+}
+
+function hashCode(str: string): number {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) {
+    h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
+  }
+  return h;
 }
 
 /**
  * Maps an array of items from arbitrary API responses (e.g. res.jobs, res.data, res.hits)
  */
-export function mapJobsResponse(responseData: any): Job[] {
+export function mapJobsResponse(responseData: any, countryCode: CountryCode = 'US'): Job[] {
   if (!responseData) return [];
-  
+
   let list: any[] = [];
   if (Array.isArray(responseData)) {
     list = responseData;
@@ -183,7 +213,9 @@ export function mapJobsResponse(responseData: any): Job[] {
     list = responseData.results;
   } else if (Array.isArray(responseData.hits)) {
     list = responseData.hits;
+  } else if (Array.isArray(responseData.search_hits)) {
+    list = responseData.search_hits;
   }
 
-  return list.map(item => mapRawJobToStandard(item));
+  return list.map(item => mapRawJobToStandard(item, countryCode));
 }
