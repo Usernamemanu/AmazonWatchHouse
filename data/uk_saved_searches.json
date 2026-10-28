@@ -1,0 +1,81 @@
+[
+  {
+    "id": "uk-search-tilbury",
+    "name": "Tilbury & Essex High Pay (£14.50+)",
+    "filters": {
+      "keyword": "",
+      "locationQuery": "Tilbury",
+      "userLat": 51.4614,
+      "userLng": 0.3648,
+      "userLocationLabel": "Tilbury, Essex (RM18)",
+      "radiusMiles": 15,
+      "shiftType": "all",
+      "minPay": 14.5,
+      "onlyNew": false
+    },
+    "alertEnabled": true,
+    "channels": [
+      "in_app",
+      "browser_push",
+      "telegram"
+    ],
+    "quietHours": {
+      "enabled": true,
+      "startTime": "22:00",
+      "endTime": "07:00"
+    },
+    "createdAt": "2026-10-26T23:43:44.572Z"
+  },
+  {
+    "id": "uk-search-south-coast",
+    "name": "Southampton & South Coast (SOU1)",
+    "filters": {
+      "keyword": "",
+      "locationQuery": "Southampton",
+      "userLat": 50.9097,
+      "userLng": -1.4044,
+      "userLocationLabel": "Southampton, Hampshire",
+      "radiusMiles": 25,
+      "shiftType": "full-time",
+      "minPay": 14,
+      "onlyNew": false
+    },
+    "alertEnabled": true,
+    "channels": [
+      "in_app",
+      "browser_push"
+    ],
+    "quietHours": {
+      "enabled": true,
+      "startTime": "22:00",
+      "endTime": "07:00"
+    },
+    "createdAt": "2026-10-27T05:43:44.572Z"
+  },
+  {
+    "id": "uk-search-doncaster",
+    "name": "Doncaster & Yorkshire (DSA6)",
+    "filters": {
+      "keyword": "DSA6",
+      "locationQuery": "Doncaster",
+      "userLat": 53.4851,
+      "userLng": -1.0964,
+      "userLocationLabel": "Doncaster, South Yorkshire",
+      "radiusMiles": 15,
+      "shiftType": "all",
+      "minPay": 13.5,
+      "onlyNew": false
+    },
+    "alertEnabled": true,
+    "channels": [
+      "in_app",
+      "telegram"
+    ],
+    "quietHours": {
+      "enabled": false,
+      "startTime": "22:00",
+      "endTime": "07:00"
+    },
+    "createdAt": "2026-10-27T11:43:44.572Z"
+  }
+]

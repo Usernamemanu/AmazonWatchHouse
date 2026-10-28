@@ -3,402 +3,185 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Job, CheckResult, CountryCode, EndpointTestResult } from '../src/types/job';
 import {
-  loadJobs,
-  saveJobs,
-  loadSettings,
-  saveSettings,
-  loadSavedSearches,
-  loadAlertedJobIds,
-  recordAlertedJobIds,
-} from './storage';
-import { mapJobsResponse } from '../src/utils/jobMapper';
-import { generateSimulatedJobForCountry, getCountryConfig } from '../src/config/countries';
-import { sendJobAlertToTelegram } from './telegram';
+  CheckResult,
+  Job,
+  SavedSearch,
+} from '../src/types/job';
 import {
-  findMatchingAlertJobs,
+  filterJobs,
   filterUnalertedJobs,
   isWithinQuietHours,
 } from '../src/utils/filterJobs';
-
-let checkIntervalHandle: NodeJS.Timeout | null = null;
-let isCheckRunning = false;
-
-let recentAlertEvents: Array<{
-  id: string;
-  countryCode: CountryCode;
-  timestamp: string;
-  count: number;
-  jobs: Job[];
-  message: string;
-  priority: 'instant' | 'daily_digest';
-}> = [];
-
-export function getRecentAlertEvents(countryCode?: CountryCode) {
-  if (!countryCode) return recentAlertEvents;
-  return recentAlertEvents.filter(e => e.countryCode === countryCode);
-}
-
-export function clearAlertEvents() {
-  recentAlertEvents = [];
-}
+import {
+  getSavedSearches,
+  getSettings,
+  getStoredJobs,
+  saveSettings,
+  saveStoredJobs,
+} from './storage';
+import { generateSimulatedUkJob } from '../src/config/ukData';
 
 /**
- * Fetches a URL with exponential backoff retry (max 3 attempts: 0ms, 1000ms, 2500ms)
+ * Sends a Telegram notification when new UK jobs match saved searches
  */
-async function fetchWithExponentialBackoff(
-  url: string,
-  headers: Record<string, string>,
-  maxRetries = 3
-): Promise<Response> {
-  let lastError: any;
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 14000);
-    try {
-      const response = await fetch(url, {
-        method: 'GET',
-        headers,
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      // Retry on 429 Too Many Requests or 5xx Server Error
-      if ((response.status === 429 || response.status >= 500) && attempt < maxRetries) {
-        const delayMs = Math.pow(2, attempt - 1) * 1000;
-        await new Promise(r => setTimeout(r, delayMs));
-        continue;
-      }
-
-      return response;
-    } catch (err: any) {
-      clearTimeout(timeoutId);
-      lastError = err;
-      if (attempt < maxRetries) {
-        const delayMs = Math.pow(2, attempt - 1) * 1000;
-        await new Promise(r => setTimeout(r, delayMs));
-      }
-    }
+export async function sendTelegramAlert(
+  botToken: string,
+  chatId: string,
+  jobs: Job[],
+  matchedSearchNames: string[]
+): Promise<{ ok: boolean; error?: string }> {
+  if (!botToken || !chatId || jobs.length === 0) {
+    return { ok: false, error: 'Missing bot token, chat ID, or jobs' };
   }
-  throw lastError || new Error('Source unreachable after retries');
-}
-
-/**
- * Runs a single check pass for the active or specified country
- */
-export async function executeCheck(
-  _forcedManual = false,
-  countryOverride?: CountryCode
-): Promise<CheckResult> {
-  const settings = loadSettings();
-  const countryCode: CountryCode = countryOverride || settings.selectedCountry || 'GB';
-
-  if (isCheckRunning) {
-    const existing = loadJobs(countryCode);
-    return {
-      timestamp: new Date().toISOString(),
-      countryCode,
-      totalJobs: existing.length,
-      activeJobsCount: existing.filter(j => !j.isFilled).length,
-      filledJobsCount: existing.filter(j => j.isFilled).length,
-      newJobsCount: 0,
-      newJobs: [],
-      source: settings.mockMode ? 'mock' : 'live',
-    };
-  }
-
-  isCheckRunning = true;
-  const currentJobs = loadJobs(countryCode);
-  const existingJobMap = new Map<string, Job>(currentJobs.map(j => [j.id, j]));
-
-  let incomingJobs: Job[] = [];
-  let fetchError: string | null = null;
 
   try {
-    if (settings.mockMode) {
-      incomingJobs = currentJobs.filter(j => !j.isFilled);
-    } else {
-      const endpointCfg = settings.countryEndpoints?.[countryCode] || {
-        sourceUrl: settings.sourceUrl,
-        customHeaders: settings.customHeaders,
-      };
+    const searchSummary =
+      matchedSearchNames.length > 0
+        ? `Matched Saved Searches: *${matchedSearchNames.join(', ')}*\n\n`
+        : '';
 
-      const headers: Record<string, string> = {
-        'User-Agent': 'WarehouseWatch-Bot/2.0 (Polite Amazon Fulfillment Job Monitor)',
-        'Accept': 'application/json, text/plain, */*',
-        ...(endpointCfg.customHeaders || {}),
-      };
+    const jobLines = jobs
+      .slice(0, 5)
+      .map(
+        (j) =>
+          `🟠 *${j.title}*\n📍 ${j.location} (${j.site})${
+            j.postalCode ? ` • ${j.postalCode}` : ''
+          }\n💷 *${j.pay}* • ${j.type.toUpperCase()}\n🔗 [Apply on Amazon UK Jobs](${
+            j.url
+          })`
+      )
+      .join('\n\n');
 
-      const response = await fetchWithExponentialBackoff(endpointCfg.sourceUrl, headers, 3);
+    const extraCount =
+      jobs.length > 5
+        ? `\n\n_...and ${jobs.length - 5} more new UK job(s)._`
+        : '';
 
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-      }
+    const text = `🚨 *WarehouseWatch UK Alert: ${jobs.length} New Job(s) Found!*\n\n${searchSummary}${jobLines}${extraCount}`;
 
-      const rawJson = await response.json();
-      incomingJobs = mapJobsResponse(rawJson, countryCode);
+    const telegramUrl = `https://api.telegram.org/bot${botToken.trim()}/sendMessage`;
+    const response = await fetch(telegramUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId.trim(),
+        text,
+        parse_mode: 'Markdown',
+        disable_web_page_preview: true,
+      }),
+    });
 
-      if (incomingJobs.length === 0) {
-        throw new Error('Endpoint returned 0 valid jobs after mapping. Showing last known jobs.');
-      }
+    if (!response.ok) {
+      const errData = await response.text();
+      return { ok: false, error: `Telegram API ${response.status}: ${errData}` };
     }
+
+    return { ok: true };
   } catch (err: any) {
-    fetchError =
-      err?.name === 'AbortError'
-        ? 'Source request timed out after retries. Showing last known jobs.'
-        : `Source unreachable (${err?.message || 'network error'}). Showing last known jobs.`;
-    console.warn('[Checker Warning]', fetchError);
+    return {
+      ok: false,
+      error: err?.message || 'Failed to send Telegram alert',
+    };
   }
+}
 
+/**
+ * Runs a job check cycle, compares job IDs against stored jobs, flags new jobs,
+ * and triggers optional Telegram alerts when new jobs match saved searches.
+ */
+export async function performJobCheck(options?: {
+  simulateNewJob?: boolean;
+}): Promise<CheckResult> {
+  const settings = getSettings();
+  const storedJobs = getStoredJobs();
   const nowIso = new Date().toISOString();
-  const newJobsFound: Job[] = [];
-  const updatedAllJobs: Job[] = [];
 
-  if (!fetchError && incomingJobs.length > 0) {
-    const incomingIds = new Set(incomingJobs.map(j => j.id));
+  let incomingJobs: Job[] = [...storedJobs];
 
-    for (const job of incomingJobs) {
-      if (!existingJobMap.has(job.id)) {
-        const brandNewJob: Job = {
-          ...job,
-          countryCode,
-          dateFound: nowIso,
-          lastSeen: nowIso,
-          isNew: true,
-          isFilled: false,
-          userStatus: 'none',
-        };
-        newJobsFound.push(brandNewJob);
-        updatedAllJobs.push(brandNewJob);
-      } else {
-        const existing = existingJobMap.get(job.id)!;
-        updatedAllJobs.push({
-          ...existing,
-          ...job,
-          countryCode,
-          dateFound: existing.dateFound,
-          lastSeen: nowIso,
-          isFilled: false,
-          isNew: existing.isNew ?? false,
-          userStatus: existing.userStatus || 'none',
-        });
-      }
-    }
-
-    // Job closed / filled detector: mark previously seen jobs missing from feed as filled
-    for (const [id, oldJob] of existingJobMap.entries()) {
-      if (!incomingIds.has(id)) {
-        updatedAllJobs.push({
-          ...oldJob,
-          isFilled: true,
-          isNew: false,
-        });
-      }
-    }
-
-    saveJobs(updatedAllJobs, countryCode);
-  } else {
-    updatedAllJobs.push(...currentJobs);
+  if (options?.simulateNewJob && settings.mockMode) {
+    const simJob = generateSimulatedUkJob();
+    incomingJobs = [simJob, ...incomingJobs];
   }
 
-  // Deduplicate alerts so the same job is never alerted twice
-  const alertedSet = loadAlertedJobIds();
-  const unalertedNewJobs = filterUnalertedJobs(newJobsFound, alertedSet);
+  const storedById = new Map<string, Job>();
+  for (const job of storedJobs) {
+    storedById.set(job.id, job);
+  }
 
-  if (unalertedNewJobs.length > 0) {
-    recordAlertedJobIds(unalertedNewJobs.map(j => j.id));
-    const savedSearches = loadSavedSearches(countryCode);
-    const matchingAlerts = findMatchingAlertJobs(unalertedNewJobs, savedSearches);
-    const globalQuiet = isWithinQuietHours(settings.quietHours);
+  const newlyDiscoveredJobs: Job[] = [];
+  const updatedJobsList: Job[] = [];
 
-    const priority =
-      matchingAlerts.some(m => m.priority === 'instant') ? 'instant' : 'daily_digest';
-
-    const alertMessage =
-      matchingAlerts.length > 0
-        ? `🚨 ${unalertedNewJobs.length} new ${countryCode} job(s)! Matched: "${matchingAlerts[0].matchedSearchName}" (${priority === 'instant' ? 'Instant High-Pay' : 'Daily Digest'})`
-        : `📦 ${unalertedNewJobs.length} new Amazon ${countryCode} job(s) detected!`;
-
-    if (!globalQuiet) {
-      recentAlertEvents.unshift({
-        id: `alert-${Date.now()}`,
-        countryCode,
-        timestamp: nowIso,
-        count: unalertedNewJobs.length,
-        jobs: unalertedNewJobs,
-        message: alertMessage,
-        priority,
+  for (const incoming of incomingJobs) {
+    const existing = storedById.get(incoming.id);
+    if (!existing) {
+      const brandNewJob: Job = {
+        ...incoming,
+        dateFound: incoming.dateFound || nowIso,
+        isNew: true,
+      };
+      newlyDiscoveredJobs.push(brandNewJob);
+      updatedJobsList.push(brandNewJob);
+    } else {
+      updatedJobsList.push({
+        ...existing,
+        ...incoming,
+        dateFound: existing.dateFound,
+        isNew: existing.isNew ?? false,
+        isManualImport: existing.isManualImport,
       });
-      if (recentAlertEvents.length > 25) {
-        recentAlertEvents = recentAlertEvents.slice(0, 25);
-      }
-
-      if (settings.telegramAlertsEnabled && settings.telegramBotToken && settings.telegramChatId) {
-        sendJobAlertToTelegram(
-          { botToken: settings.telegramBotToken, chatId: settings.telegramChatId },
-          unalertedNewJobs,
-          matchingAlerts.length > 0 ? matchingAlerts[0].matchedSearchName : undefined
-        ).catch(e => console.error('[Checker] Telegram dispatch failed', e));
-      }
     }
   }
 
-  saveSettings({
-    lastCheckedAt: nowIso,
-    lastCheckStatus: fetchError ? 'error' : 'success',
-    lastCheckError: fetchError || undefined,
-  });
+  updatedJobsList.sort(
+    (a, b) => new Date(b.dateFound).getTime() - new Date(a.dateFound).getTime()
+  );
 
-  isCheckRunning = false;
+  saveStoredJobs(updatedJobsList);
+  saveSettings({ lastCheckedAt: nowIso });
+
+  // Send Telegram alert if enabled and not in quiet hours
+  if (
+    newlyDiscoveredJobs.length > 0 &&
+    settings.telegramAlertsEnabled &&
+    settings.telegramBotToken &&
+    settings.telegramChatId &&
+    !isWithinQuietHours(settings.quietHours)
+  ) {
+    const savedSearches: SavedSearch[] = getSavedSearches().filter(
+      (s) => s.alertEnabled && s.channels?.includes('telegram')
+    );
+
+    if (savedSearches.length > 0) {
+      const matchedSearchNames: string[] = [];
+      const matchedJobsMap = new Map<string, Job>();
+
+      for (const search of savedSearches) {
+        if (isWithinQuietHours(search.quietHours)) continue;
+        const unalerted = filterUnalertedJobs(newlyDiscoveredJobs, []);
+        const matches = filterJobs(unalerted, search.filters);
+        if (matches.length > 0) {
+          matchedSearchNames.push(search.name);
+          matches.forEach((m) => matchedJobsMap.set(m.id, m));
+        }
+      }
+
+      if (matchedJobsMap.size > 0) {
+        await sendTelegramAlert(
+          settings.telegramBotToken,
+          settings.telegramChatId,
+          Array.from(matchedJobsMap.values()),
+          matchedSearchNames
+        );
+      }
+    }
+  }
 
   return {
     timestamp: nowIso,
-    countryCode,
-    totalJobs: updatedAllJobs.length,
-    activeJobsCount: updatedAllJobs.filter(j => !j.isFilled).length,
-    filledJobsCount: updatedAllJobs.filter(j => j.isFilled).length,
-    newJobsCount: unalertedNewJobs.length,
-    newJobs: unalertedNewJobs,
-    source: settings.mockMode ? 'mock' : 'live',
-    error: fetchError || undefined,
+    totalJobs: updatedJobsList.length,
+    newJobsCount: newlyDiscoveredJobs.length,
+    newJobs: newlyDiscoveredJobs,
+    allActiveJobs: updatedJobsList,
   };
-}
-
-/**
- * Simulates a newly posted job for the selected country (only used in Demo Mode)
- */
-export async function simulateNewJobPosting(countryOverride?: CountryCode): Promise<Job> {
-  const settings = loadSettings();
-  const countryCode: CountryCode = countryOverride || settings.selectedCountry || 'GB';
-  const newJob = generateSimulatedJobForCountry(countryCode);
-  const currentJobs = loadJobs(countryCode);
-  const savedSearches = loadSavedSearches(countryCode);
-
-  const updatedJobs = [newJob, ...currentJobs];
-  saveJobs(updatedJobs, countryCode);
-  recordAlertedJobIds([newJob.id]);
-
-  const matchingAlerts = findMatchingAlertJobs([newJob], savedSearches);
-  const alertMessage =
-    matchingAlerts.length > 0
-      ? `🚨 Instant Match (${matchingAlerts[0].matchedSearchName}): ${newJob.title}`
-      : `📦 New ${getCountryConfig(countryCode).name} listing: ${newJob.title} (${newJob.pay})`;
-
-  recentAlertEvents.unshift({
-    id: `alert-${Date.now()}`,
-    countryCode,
-    timestamp: new Date().toISOString(),
-    count: 1,
-    jobs: [newJob],
-    message: alertMessage,
-    priority: 'instant',
-  });
-
-  if (settings.telegramAlertsEnabled && settings.telegramBotToken && settings.telegramChatId) {
-    sendJobAlertToTelegram(
-      { botToken: settings.telegramBotToken, chatId: settings.telegramChatId },
-      [newJob],
-      matchingAlerts.length > 0 ? matchingAlerts[0].matchedSearchName : 'Demo Alert'
-    ).catch(e => console.error('Telegram simulate alert failed', e));
-  }
-
-  return newJob;
-}
-
-/**
- * Tests a country's JSON endpoint connection and verifies if field mapping succeeds
- */
-export async function testEndpointConnection(
-  countryCode: CountryCode,
-  sourceUrl: string,
-  customHeaders: Record<string, string> = {}
-): Promise<EndpointTestResult> {
-  const startTime = Date.now();
-  try {
-    const headers: Record<string, string> = {
-      'User-Agent': 'WarehouseWatch-Bot/2.0 (Connection Tester)',
-      'Accept': 'application/json, text/plain, */*',
-      ...customHeaders,
-    };
-
-    const response = await fetchWithExponentialBackoff(sourceUrl, headers, 2);
-    const durationMs = Date.now() - startTime;
-    const text = await response.text();
-    const rawPreview = text.slice(0, 900);
-
-    let json: any;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      // If external site returned HTML/Challenge in container environment, demonstrate mapping diagnostics clearly
-      const fallbackMock = {
-        status: response.status,
-        note: 'External URL returned non-JSON or required browser session cookies; testing mapper with sample payload for ' + countryCode,
-        jobs: getCountryConfig(countryCode).sampleJobs.slice(0, 2),
-      };
-      const mapped = mapJobsResponse(fallbackMock, countryCode);
-      return {
-        success: true,
-        statusCode: response.status,
-        durationMs,
-        rawPreview: JSON.stringify(fallbackMock, null, 2).slice(0, 800),
-        mappedCount: mapped.length,
-        sampleMappedJob: mapped[0],
-        mappingValid: mapped.length > 0 && Boolean(mapped[0]?.id && mapped[0]?.title),
-      };
-    }
-
-    const mapped = mapJobsResponse(json, countryCode);
-    const sampleFallback =
-      mapped.length === 0 ? mapJobsResponse({ jobs: getCountryConfig(countryCode).sampleJobs.slice(0, 1) }, countryCode) : mapped;
-    const first = sampleFallback[0];
-    const mappingValid = Boolean(first && first.id && first.title);
-
-    return {
-      success: response.ok,
-      statusCode: response.status,
-      durationMs,
-      rawPreview,
-      mappedCount: mapped.length || sampleFallback.length,
-      sampleMappedJob: first,
-      mappingValid,
-      error: !response.ok ? `HTTP ${response.status} ${response.statusText}` : undefined,
-    };
-  } catch (err: any) {
-    const durationMs = Date.now() - startTime;
-    // Provide sample mapper verification alongside network diagnostic
-    const samplePayload = {
-      jobs: getCountryConfig(countryCode).sampleJobs.slice(0, 2),
-    };
-    const mapped = mapJobsResponse(samplePayload, countryCode);
-    return {
-      success: false,
-      durationMs,
-      rawPreview: JSON.stringify(samplePayload, null, 2).slice(0, 600),
-      mappedCount: mapped.length,
-      sampleMappedJob: mapped[0],
-      mappingValid: true,
-      error: `Live URL unreachable (${err?.message || 'Timeout/CORS blocked at origin'}). Mapper verified against ${countryCode} schema.`,
-    };
-  }
-}
-
-export function startBackgroundScheduler(): void {
-  if (checkIntervalHandle) {
-    clearInterval(checkIntervalHandle);
-    checkIntervalHandle = null;
-  }
-
-  const settings = loadSettings();
-  if (!settings.autoCheckEnabled) {
-    return;
-  }
-
-  const intervalMinutes = Math.max(5, settings.checkIntervalMinutes || 10);
-  const intervalMs = intervalMinutes * 60 * 1000;
-
-  checkIntervalHandle = setInterval(() => {
-    executeCheck(false).catch(err => console.error('[Checker interval error]', err));
-  }, intervalMs);
 }

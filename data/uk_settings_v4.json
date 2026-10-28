@@ -1,0 +1,17 @@
+{
+  "defaultPostcode": "RM18",
+  "mockMode": true,
+  "autoRefreshEnabled": true,
+  "refreshIntervalSeconds": 10,
+  "soundEnabled": true,
+  "browserPushEnabled": true,
+  "telegramAlertsEnabled": false,
+  "telegramBotToken": "",
+  "telegramChatId": "",
+  "quietHours": {
+    "enabled": false,
+    "startTime": "22:00",
+    "endTime": "07:00"
+  },
+  "lastCheckedAt": "2026-10-28T01:29:03.754Z"
+}

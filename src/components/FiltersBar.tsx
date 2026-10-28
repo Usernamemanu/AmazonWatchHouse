@@ -5,303 +5,292 @@
 
 import React, { useState } from 'react';
 import {
-  Search,
-  MapPin,
-  BookmarkPlus,
-  RotateCcw,
-  Sparkles,
-  LayoutGrid,
-  List,
-  ArrowUpDown,
   ChevronDown,
   ChevronUp,
+  RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
-import { FilterOptions, SavedSearch, CountryCode, SortOption } from '../types/job';
-import { getCountryConfig } from '../config/countries';
+import {
+  FilterOptions,
+  RadiusOption,
+  SortOption,
+} from '../types/job';
+import { UK_WAREHOUSE_SITES } from '../config/ukData';
 
 interface FiltersBarProps {
-  selectedCountry: CountryCode;
   filters: FilterOptions;
   setFilters: React.Dispatch<React.SetStateAction<FilterOptions>>;
   sortBy: SortOption;
   setSortBy: (sort: SortOption) => void;
-  viewMode: 'grid' | 'list';
-  setViewMode: (mode: 'grid' | 'list') => void;
-  savedSearches: SavedSearch[];
-  onSelectSavedSearch: (search: SavedSearch) => void;
-  onOpenSaveModal: () => void;
-  totalMatches: number;
-  newMatchesCount: number;
+  onResetFilters: () => void;
 }
 
+const RADIUS_OPTIONS: RadiusOption[] = [5, 10, 15, 25, 50];
+
 export const FiltersBar: React.FC<FiltersBarProps> = ({
-  selectedCountry,
   filters,
   setFilters,
   sortBy,
   setSortBy,
-  viewMode,
-  setViewMode,
-  savedSearches,
-  onSelectSavedSearch,
-  onOpenSaveModal,
-  totalMatches,
-  newMatchesCount,
+  onResetFilters,
 }) => {
-  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const countryCfg = getCountryConfig(selectedCountry);
+  const [isMobileCollapsed, setIsMobileCollapsed] = useState(true);
+  const [isMoreFiltersOpen, setIsMoreFiltersOpen] = useState(false);
 
-  const handleReset = () => {
-    setFilters({
-      keyword: '',
-      location: '',
-      radiusMiles: undefined,
-      shiftType: 'all',
-      minPay: 0,
-      onlyNew: false,
-    });
-  };
-
-  const isFiltered =
-    filters.keyword !== '' ||
-    filters.location !== '' ||
+  const hasActiveFilters =
     filters.shiftType !== 'all' ||
     filters.minPay > 0 ||
+    filters.keyword.trim() !== '' ||
     filters.onlyNew;
 
-  const formatSliderValue = (val: number) => {
-    if (val <= 0) return 'Any';
-    if (selectedCountry === 'IN') {
-      return `${countryCfg.currencySymbol}${val.toLocaleString('en-IN')}/${countryCfg.payUnit}`;
-    }
-    return `${countryCfg.currencySymbol}${val}/${countryCfg.payUnit === 'hour' ? 'hr' : countryCfg.payUnit}`;
-  };
-
   return (
-    <div className="bg-slate-900/90 rounded-2xl border border-slate-800 p-4 sm:p-5 shadow-xl space-y-4">
-      {/* Top Saved Searches Quick Bar + Mobile Filter Collapse Button */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar text-xs flex-1">
-          <span className="text-slate-400 font-semibold shrink-0">Saved ({countryCfg.code}):</span>
-          {savedSearches.length === 0 ? (
-            <span className="text-slate-500 italic text-xs">None saved for {countryCfg.name} yet</span>
-          ) : (
-            savedSearches.map(search => (
-              <button
-                key={search.id}
-                type="button"
-                onClick={() => onSelectSavedSearch(search)}
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-800/90 hover:bg-amber-500/15 text-slate-200 hover:text-amber-400 border border-slate-700/80 hover:border-amber-500/40 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
-              >
-                <span>{search.name}</span>
-                {search.filters.minPay > 0 && (
-                  <span className="text-[10px] text-amber-400 font-mono">
-                    {countryCfg.currencySymbol}
-                    {search.filters.minPay}+
-                  </span>
-                )}
-              </button>
-            ))
-          )}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setMobileFiltersOpen(p => !p)}
-          className="md:hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 text-amber-400 border border-slate-700 shrink-0"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5" />
-          <span>Filters</span>
-          {mobileFiltersOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-        </button>
-      </div>
-
-      {/* Main Filter Controls Grid (Always visible on md+, collapsible on mobile) */}
-      <div className={`${mobileFiltersOpen ? 'grid' : 'hidden md:grid'} grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3`}>
-        {/* 1. Keyword search */}
-        <div className="lg:col-span-4 relative">
-          <label htmlFor="filter-keyword" className="block text-xs font-semibold text-slate-300 mb-1">
-            Keyword or Facility Code
-          </label>
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              id="filter-keyword"
-              type="text"
-              placeholder={
-                selectedCountry === 'GB'
-                  ? 'e.g. LCY2, DSA6, EUKA, Operative'
-                  : selectedCountry === 'IN'
-                  ? 'e.g. BLR5, HYD8, MAA4, Associate'
-                  : 'e.g. ONT8, JFK8, Packer, Robotics'
-              }
-              value={filters.keyword}
-              onChange={e => setFilters(prev => ({ ...prev, keyword: e.target.value }))}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition-colors"
-            />
-          </div>
-        </div>
-
-        {/* 2. Country-Specific Location / Postcode / PIN search */}
-        <div className="lg:col-span-3 relative">
-          <label htmlFor="filter-location" className="block text-xs font-semibold text-slate-300 mb-1">
-            {countryCfg.locationLabel}
-          </label>
-          <div className="relative">
-            <MapPin className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              id="filter-location"
-              type="text"
-              placeholder={countryCfg.locationPlaceholder}
-              value={filters.location}
-              onChange={e => setFilters(prev => ({ ...prev, location: e.target.value }))}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition-colors"
-            />
-          </div>
-        </div>
-
-        {/* 3. Shift Type Selector */}
-        <div className="lg:col-span-3 relative">
-          <label htmlFor="filter-shifttype" className="block text-xs font-semibold text-slate-300 mb-1">
-            Shift Type
-          </label>
-          <select
-            id="filter-shifttype"
-            value={filters.shiftType}
-            onChange={e => setFilters(prev => ({ ...prev, shiftType: e.target.value }))}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition-colors"
-          >
-            <option value="all">All Shift Types</option>
-            <option value="full-time">Full-Time</option>
-            <option value="part-time">Part-Time</option>
-            <option value="seasonal">Seasonal Peak</option>
-            <option value="flexible">Flexible / AnyTime</option>
-          </select>
-        </div>
-
-        {/* 4. Rescaled Minimum Pay Slider */}
-        <div className="lg:col-span-2 relative">
-          <div className="flex justify-between items-center mb-1">
-            <label htmlFor="filter-minpay" className="block text-xs font-semibold text-slate-300">
-              Min Pay ({countryCfg.currencySymbol})
-            </label>
-            <span className="text-xs font-bold text-amber-400">
-              {formatSliderValue(filters.minPay)}
-            </span>
-          </div>
-          <div className="flex items-center gap-2 pt-1">
-            <span className="text-xs font-bold text-slate-400">{countryCfg.currencySymbol}</span>
-            <input
-              id="filter-minpay"
-              type="range"
-              min="0"
-              max={countryCfg.paySliderMax}
-              step={countryCfg.paySliderStep}
-              value={filters.minPay}
-              onChange={e => setFilters(prev => ({ ...prev, minPay: parseFloat(e.target.value) }))}
-              className="w-full accent-amber-500 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* Bottom Bar: Only New toggle, Sort dropdown, Grid/List toggle, Save Search */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800/80">
-        {/* Left: Only New & Count */}
-        <div className="flex flex-wrap items-center gap-3">
+    <section
+      aria-label="Job filters"
+      className="bg-zinc-900/70 border-b border-zinc-800/80"
+    >
+      <div className="max-w-6xl mx-auto px-3 sm:px-6 py-2.5">
+        {/* Mobile Collapsible Header Row */}
+        <div className="flex sm:hidden items-center justify-between gap-2 mb-1">
           <button
             type="button"
-            onClick={() => setFilters(prev => ({ ...prev, onlyNew: !prev.onlyNew }))}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-              filters.onlyNew
-                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 shadow-sm'
-                : 'bg-slate-950 text-slate-300 border-slate-800 hover:text-white'
-            }`}
+            onClick={() => setIsMobileCollapsed((prev) => !prev)}
+            aria-expanded={!isMobileCollapsed}
+            aria-label="Toggle filter bar"
+            className="min-h-[44px] px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs font-bold text-zinc-200 inline-flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer"
           >
-            <Sparkles className={`w-3.5 h-3.5 ${filters.onlyNew ? 'text-amber-400' : 'text-slate-400'}`} />
-            <span>Only NEW Jobs</span>
-            {newMatchesCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-amber-500 text-slate-950 font-bold">
-                {newMatchesCount}
-              </span>
+            <SlidersHorizontal className="w-3.5 h-3.5 text-orange-400" />
+            <span>
+              Filters ({filters.radiusMiles} mi ·{' '}
+              {sortBy === 'nearest'
+                ? 'Nearest'
+                : sortBy === 'newest'
+                ? 'Newest'
+                : 'Highest pay'}
+              )
+            </span>
+            {isMobileCollapsed ? (
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
+            ) : (
+              <ChevronUp className="w-3.5 h-3.5 text-zinc-400" />
             )}
           </button>
 
-          <span className="text-xs text-slate-300">
-            Showing <strong className="text-white font-bold">{totalMatches}</strong> matching {countryCfg.name} listing
-            {totalMatches === 1 ? '' : 's'}
-          </span>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={onResetFilters}
+              className="min-h-[44px] px-3 rounded-xl text-xs font-semibold text-orange-400 hover:text-orange-300 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset</span>
+            </button>
+          )}
         </div>
 
-        {/* Right: Sort Dropdown, View Toggle, Reset, Save Search */}
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Sort Dropdown */}
-          <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1">
-            <ArrowUpDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <label htmlFor="sort-jobs-select" className="text-[11px] text-slate-400 font-semibold">
-              Sort:
+        {/* Main Single Row of Filters: Radius, Shift Type, Minimum Pay, Sort Dropdown, and "More filters" */}
+        <div
+          className={`${
+            isMobileCollapsed ? 'hidden sm:flex' : 'flex'
+          } flex-wrap items-center gap-2`}
+        >
+          {/* 1. Radius Dropdown */}
+          <div className="flex items-center">
+            <label htmlFor="filter-radius" className="sr-only">
+              Radius in miles
             </label>
             <select
-              id="sort-jobs-select"
-              aria-label="Sort jobs"
-              value={sortBy}
-              onChange={e => setSortBy(e.target.value as SortOption)}
-              className="bg-transparent text-xs font-bold text-white focus:outline-none cursor-pointer"
+              id="filter-radius"
+              aria-label="Search radius"
+              value={filters.radiusMiles}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  radiusMiles: Number(e.target.value) as RadiusOption,
+                }))
+              }
+              className="min-h-[44px] bg-zinc-950 border border-zinc-800 hover:border-zinc-700 focus:border-orange-500 rounded-xl px-3 text-xs font-semibold text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer tabular-nums"
             >
-              <option value="newest" className="bg-slate-900">Newest First</option>
-              <option value="highest_pay" className="bg-slate-900">Highest Pay</option>
-              <option value="nearest" className="bg-slate-900">Nearest to Me</option>
+              {RADIUS_OPTIONS.map((r) => (
+                <option key={r} value={r}>
+                  Within {r} miles
+                </option>
+              ))}
             </select>
           </div>
 
-          {/* Grid / List View Toggle */}
-          <div className="inline-flex items-center bg-slate-950 border border-slate-800 rounded-xl p-0.5">
-            <button
-              type="button"
-              onClick={() => setViewMode('grid')}
-              aria-label="Grid View"
-              title="Grid View"
-              className={`p-1.5 rounded-lg text-xs transition-colors ${
-                viewMode === 'grid' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
-              }`}
+          {/* 2. Shift Type Dropdown */}
+          <div className="flex items-center">
+            <label htmlFor="filter-shift" className="sr-only">
+              Shift type
+            </label>
+            <select
+              id="filter-shift"
+              aria-label="Shift type"
+              value={filters.shiftType}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  shiftType: e.target.value,
+                }))
+              }
+              className="min-h-[44px] bg-zinc-950 border border-zinc-800 hover:border-zinc-700 focus:border-orange-500 rounded-xl px-3 text-xs font-semibold text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer"
             >
-              <LayoutGrid className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('list')}
-              aria-label="List View"
-              title="List View"
-              className={`p-1.5 rounded-lg text-xs transition-colors ${
-                viewMode === 'list' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <List className="w-3.5 h-3.5" />
-            </button>
+              <option value="all">All shifts</option>
+              <option value="full-time">Full-Time</option>
+              <option value="part-time">Part-Time</option>
+              <option value="seasonal">Seasonal</option>
+              <option value="flexible">Flexible</option>
+            </select>
           </div>
 
-          {isFiltered && (
-            <button
-              type="button"
-              onClick={handleReset}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-300 hover:text-white bg-slate-950 hover:bg-slate-800 border border-slate-800 transition-colors"
+          {/* 3. Minimum Pay Dropdown */}
+          <div className="flex items-center">
+            <label htmlFor="filter-min-pay" className="sr-only">
+              Minimum hourly pay
+            </label>
+            <select
+              id="filter-min-pay"
+              aria-label="Minimum pay"
+              value={filters.minPay}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  minPay: Number(e.target.value),
+                }))
+              }
+              className="min-h-[44px] bg-zinc-950 border border-zinc-800 hover:border-zinc-700 focus:border-orange-500 rounded-xl px-3 text-xs font-semibold text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer tabular-nums"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Clear Filters
-            </button>
-          )}
+              <option value={0}>Any pay (£/hr)</option>
+              <option value={13.5}>£13.50+ / hr</option>
+              <option value={14.0}>£14.00+ / hr</option>
+              <option value={14.5}>£14.50+ / hr</option>
+              <option value={15.0}>£15.00+ / hr</option>
+            </select>
+          </div>
 
+          {/* 4. Sort Dropdown (Nearest, Newest, Highest pay) */}
+          <div className="flex items-center">
+            <label htmlFor="filter-sort" className="sr-only">
+              Sort jobs by
+            </label>
+            <select
+              id="filter-sort"
+              aria-label="Sort jobs"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortOption)}
+              className="min-h-[44px] bg-zinc-950 border border-zinc-800 hover:border-zinc-700 focus:border-orange-500 rounded-xl px-3 text-xs font-semibold text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer"
+            >
+              <option value="nearest">Sort: Nearest</option>
+              <option value="newest">Sort: Newest</option>
+              <option value="highest_pay">Sort: Highest pay</option>
+            </select>
+          </div>
+
+          {/* 5. "More filters" Button */}
           <button
             type="button"
-            onClick={onOpenSaveModal}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 border border-amber-500/40 transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+            onClick={() => setIsMoreFiltersOpen((prev) => !prev)}
+            aria-expanded={isMoreFiltersOpen}
+            className={`min-h-[44px] px-3.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer whitespace-nowrap ${
+              isMoreFiltersOpen || filters.keyword.trim() !== '' || filters.onlyNew
+                ? 'bg-orange-500/15 border-orange-500/50 text-orange-300'
+                : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:text-white hover:border-zinc-700'
+            }`}
           >
-            <BookmarkPlus className="w-3.5 h-3.5 text-amber-400" />
-            <span>Save Search</span>
+            <SlidersHorizontal className="w-3.5 h-3.5 text-orange-400" />
+            <span>More filters</span>
           </button>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={onResetFilters}
+              aria-label="Reset all filters"
+              className="hidden sm:inline-flex min-h-[44px] px-3 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer ml-auto"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset</span>
+            </button>
+          )}
         </div>
+
+        {/* Extra Filters Panel behind "More filters" */}
+        {isMoreFiltersOpen && !isMobileCollapsed && (
+          <div className="mt-2.5 pt-2.5 border-t border-zinc-800/80 flex flex-wrap items-center gap-3">
+            <div className="flex-1 min-w-[200px]">
+              <label
+                htmlFor="filter-keyword"
+                className="block text-[11px] font-semibold text-zinc-400 mb-1"
+              >
+                Keyword or UK Site Code
+              </label>
+              <input
+                id="filter-keyword"
+                type="text"
+                value={filters.keyword}
+                onChange={(e) =>
+                  setFilters((prev) => ({
+                    ...prev,
+                    keyword: e.target.value,
+                  }))
+                }
+                placeholder="e.g. LCY2, SOU1, DSA6, Robotics, Night..."
+                className="w-full min-h-[40px] bg-zinc-950 border border-zinc-800 focus:border-orange-500 rounded-xl px-3 text-xs text-white placeholder-zinc-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="filter-site-select"
+                className="block text-[11px] font-semibold text-zinc-400 mb-1"
+              >
+                Quick Site Filter
+              </label>
+              <select
+                id="filter-site-select"
+                value={
+                  UK_WAREHOUSE_SITES.some(
+                    (s) => s.site === filters.keyword.toUpperCase()
+                  )
+                    ? filters.keyword.toUpperCase()
+                    : ''
+                }
+                onChange={(e) =>
+                  setFilters((prev) => ({
+                    ...prev,
+                    keyword: e.target.value,
+                  }))
+                }
+                className="min-h-[40px] bg-zinc-950 border border-zinc-800 focus:border-orange-500 rounded-xl px-3 text-xs text-zinc-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer"
+              >
+                <option value="">All UK Warehouse Sites</option>
+                {UK_WAREHOUSE_SITES.map((s) => (
+                  <option key={s.site} value={s.site}>
+                    {s.site} — {s.town}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="pt-4">
+              <label className="min-h-[40px] px-3 rounded-xl bg-zinc-950 border border-zinc-800 inline-flex items-center gap-2 text-xs font-semibold text-zinc-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={filters.onlyNew}
+                  onChange={(e) =>
+                    setFilters((prev) => ({
+                      ...prev,
+                      onlyNew: e.target.checked,
+                    }))
+                  }
+                  className="accent-orange-500 w-4 h-4 rounded"
+                />
+                <span>Only new jobs</span>
+              </label>
+            </div>
+          </div>
+        )}
       </div>
-    </div>
+    </section>
   );
 };

@@ -3,407 +3,344 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import express, { Request, Response } from 'express';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import path from 'path';
 import {
-  loadAllJobsByCountry,
-  loadJobs,
-  saveJobs,
-  loadSettings,
+  addBulkManualJobsToStorage,
+  addManualJobToStorage,
+  clearAllUserData,
+  exportUserDataBackup,
   getSanitizedClientSettings,
-  saveSettings,
-  loadSavedSearches,
+  getSavedSearches,
+  getSettings,
+  getStoredJobs,
+  getTrackedStatuses,
+  importUserDataBackup,
   saveSavedSearches,
+  saveSettings,
+  saveStoredJobs,
+  updateJobUserStatus,
 } from './server/storage';
 import {
-  executeCheck,
-  simulateNewJobPosting,
-  startBackgroundScheduler,
-  getRecentAlertEvents,
-  clearAlertEvents,
-  testEndpointConnection,
+  performJobCheck,
+  sendTelegramAlert,
 } from './server/checker';
-import { sendTelegramMessage } from './server/telegram';
-import { CountryCode, SavedSearch, JobUserStatus } from './src/types/job';
+import { INITIAL_UK_JOBS } from './src/config/ukData';
+import {
+  BulkManualImportInput,
+  JobUserStatus,
+  ManualImportInput,
+  SavedSearch,
+  UkLocationSuggestion,
+} from './src/types/job';
+import {
+  getUkLocationSuggestions,
+  resolveUkLocationCoordinates,
+} from './src/utils/filterJobs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const PORT = 3000;
 
-function resolveCountry(req: Request): CountryCode {
-  const q = (req.query.country || req.body?.country || req.body?.countryCode) as string | undefined;
-  if (q === 'GB' || q === 'US' || q === 'IN') {
-    return q;
+/**
+ * Server-side UK Geocoder:
+ * Resolves full postcodes, outcodes (e.g. RM18, SO14), or UK town names
+ * using our built-in UK gazetteer + free postcodes.io API.
+ */
+async function geocodeUkQuery(query: string): Promise<{
+  suggestions: UkLocationSuggestion[];
+  resolved: UkLocationSuggestion | null;
+}> {
+  const trimmed = (query || '').trim();
+  if (!trimmed) {
+    return { suggestions: getUkLocationSuggestions(''), resolved: null };
   }
-  return loadSettings().selectedCountry || 'GB';
+
+  const localSuggestions = getUkLocationSuggestions(trimmed);
+  const localResolved = resolveUkLocationCoordinates(trimmed);
+
+  const postcodeRegex = /^[A-Z]{1,2}\d[A-Z\d]?\s*\d?[A-Z]{0,2}$/i;
+  if (postcodeRegex.test(trimmed)) {
+    const cleanCode = trimmed.replace(/\s+/g, '').toUpperCase();
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3500);
+
+      const endpoint =
+        cleanCode.length >= 5
+          ? `https://api.postcodes.io/postcodes/${encodeURIComponent(cleanCode)}`
+          : `https://api.postcodes.io/outcodes/${encodeURIComponent(cleanCode)}`;
+
+      const res = await fetch(endpoint, { signal: controller.signal });
+      clearTimeout(timeout);
+
+      if (res.ok) {
+        const data: any = await res.json();
+        if (data?.result && typeof data.result.latitude === 'number') {
+          const r = data.result;
+          const townName =
+            r.admin_district ||
+            r.parish ||
+            (Array.isArray(r.admin_district) ? r.admin_district[0] : '') ||
+            trimmed.toUpperCase();
+          const countyName = r.region || r.country || 'United Kingdom';
+          const codeDisplay = r.postcode || r.outcode || trimmed.toUpperCase();
+
+          const apiMatch: UkLocationSuggestion = {
+            label: `${townName} (${codeDisplay})`,
+            postcodeOrArea: codeDisplay,
+            town: townName,
+            county: countyName,
+            lat: r.latitude,
+            lng: r.longitude,
+          };
+
+          const merged = [
+            apiMatch,
+            ...localSuggestions.filter(
+              (s) =>
+                s.postcodeOrArea.toUpperCase() !== codeDisplay.toUpperCase()
+            ),
+          ].slice(0, 8);
+
+          return {
+            suggestions: merged,
+            resolved: apiMatch,
+          };
+        }
+      }
+    } catch {
+      // Fall back to local gazetteer silently if offline or postcodes.io times out
+    }
+  }
+
+  return {
+    suggestions: localSuggestions,
+    resolved: localResolved || localSuggestions[0] || null,
+  };
 }
 
-async function startAppServer() {
+async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
-
   app.use(express.json({ limit: '2mb' }));
 
-  // Initialize storage & background checker on startup
-  loadAllJobsByCountry();
-  loadSettings();
-  loadSavedSearches();
-  startBackgroundScheduler();
-
-  // =========================================================================
-  // API ROUTES
-  // =========================================================================
-
-  // 1. Get active jobs for Dashboard (filtered by country)
-  app.get('/api/jobs', (req: Request, res: Response) => {
-    try {
-      const country = resolveCountry(req);
-      const allJobs = loadJobs(country);
-      const activeJobs = allJobs.filter(j => !j.isFilled);
-      const settings = getSanitizedClientSettings();
-      res.json({
-        success: true,
-        countryCode: country,
-        jobs: activeJobs,
-        totalActive: activeJobs.length,
-        totalHistorical: allJobs.length,
-        lastCheckedAt: settings.lastCheckedAt,
-        lastCheckStatus: settings.lastCheckStatus,
-        lastCheckError: settings.lastCheckError,
-        mockMode: settings.mockMode,
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
+  // 1. GET /api/geocode?q=... -> UK postcode & town geocoding + autocomplete suggestions
+  app.get('/api/geocode', async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const result = await geocodeUkQuery(q);
+    res.json(result);
   });
 
-  // 2. Get all jobs (including filled/expired) for History Archive
-  app.get('/api/history', (req: Request, res: Response) => {
-    try {
-      const country = resolveCountry(req);
-      const allJobs = loadJobs(country);
-      const settings = getSanitizedClientSettings();
-      res.json({
-        success: true,
-        countryCode: country,
-        jobs: allJobs,
-        total: allJobs.length,
-        activeCount: allJobs.filter(j => !j.isFilled).length,
-        filledCount: allJobs.filter(j => j.isFilled).length,
-        lastCheckedAt: settings.lastCheckedAt,
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 3. Update job userStatus ('none' | 'favourite' | 'applied' | 'not_interested')
-  app.post('/api/jobs/:id/status', (req: Request, res: Response) => {
-    try {
-      const { id } = req.params;
-      const country = resolveCountry(req);
-      const status = (req.body.status || 'none') as JobUserStatus;
-      const jobs = loadJobs(country);
-      const updated = jobs.map(j => (j.id === id ? { ...j, userStatus: status } : j));
-      saveJobs(updated, country);
-      res.json({
-        success: true,
-        jobs: updated.filter(j => !j.isFilled),
-        allJobs: updated,
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 4. Trigger manual "Check Now"
-  app.post('/api/check', async (req: Request, res: Response) => {
-    try {
-      const country = resolveCountry(req);
-      const result = await executeCheck(true, country);
-      res.json({
-        success: true,
-        result,
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 5. Simulate a newly discovered job (Demo Mode only)
-  app.post('/api/simulate-job', async (req: Request, res: Response) => {
-    try {
-      const country = resolveCountry(req);
-      const newJob = await simulateNewJobPosting(country);
-      res.json({
-        success: true,
-        job: newJob,
-        message: `Simulated ${country} job ${newJob.id} created!`,
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 6. Mark jobs as viewed (removes "isNew" badge for that country)
-  app.post('/api/mark-viewed', (req: Request, res: Response) => {
-    try {
-      const country = resolveCountry(req);
-      const { jobIds } = req.body;
-      const allJobs = loadJobs(country);
-      let updatedCount = 0;
-
-      const updated = allJobs.map(j => {
-        if (!jobIds || jobIds.includes(j.id)) {
-          if (j.isNew) {
-            updatedCount++;
-            return { ...j, isNew: false };
-          }
-        }
-        return j;
-      });
-
-      if (updatedCount > 0) {
-        saveJobs(updated, country);
-      }
-
-      res.json({ success: true, updatedCount });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 7. Settings endpoints (Telegram bot token is always masked in responses)
-  app.get('/api/settings', (_req: Request, res: Response) => {
-    try {
-      const settings = getSanitizedClientSettings();
-      res.json({ success: true, settings });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.post('/api/settings', (req: Request, res: Response) => {
-    try {
-      const incoming = req.body;
-      saveSettings(incoming);
-      startBackgroundScheduler();
-      res.json({ success: true, settings: getSanitizedClientSettings() });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 8. Test country JSON endpoint connection and mapping
-  app.post('/api/test-endpoint', async (req: Request, res: Response) => {
-    try {
-      const country = resolveCountry(req);
-      const { sourceUrl, customHeaders } = req.body;
-      if (!sourceUrl) {
-        return res.status(400).json({ success: false, error: 'Endpoint URL is required' });
-      }
-      const testResult = await testEndpointConnection(country, sourceUrl, customHeaders || {});
-      res.json({ success: true, testResult });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 9. Test Telegram connection (uses stored backend token if input is masked/omitted)
-  app.post('/api/test-telegram', async (req: Request, res: Response) => {
-    try {
-      const stored = loadSettings();
-      const rawInputToken = (req.body.botToken || '').trim();
-      const effectiveToken =
-        rawInputToken && !rawInputToken.startsWith('••••')
-          ? rawInputToken
-          : stored.telegramBotToken || '';
-      const chatId = (req.body.chatId || stored.telegramChatId || '').trim();
-
-      if (!effectiveToken || !chatId) {
-        return res.status(400).json({
-          success: false,
-          error: 'Please enter both a Telegram Bot Token and Chat ID to test.',
-        });
-      }
-
-      const text = `🔔 *WarehouseWatch Test Notification*\n━━━━━━━━━━━━━━━━━━━\n\nYour Telegram alerts are linked and ready for *${stored.selectedCountry}* warehouse listings!\n\n⏱️ _Tested at: ${new Date().toLocaleTimeString()}_`;
-      const result = await sendTelegramMessage({ botToken: effectiveToken, chatId }, text, 'Markdown');
-
-      if (!result.success) {
-        return res.status(400).json({ success: false, error: result.error });
-      }
-
-      res.json({ success: true, message: 'Test message sent to Telegram!' });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 10. Saved searches (per country)
-  app.get('/api/saved-searches', (req: Request, res: Response) => {
-    try {
-      const country = req.query.country as CountryCode | undefined;
-      const searches = loadSavedSearches(country);
-      res.json({ success: true, searches });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.post('/api/saved-searches', (req: Request, res: Response) => {
-    try {
-      const country = resolveCountry(req);
-      const { name, filters, alertEnabled, channels, priority, quietHours } = req.body;
-      if (!name || !name.trim()) {
-        return res.status(400).json({ success: false, error: 'Search name is required' });
-      }
-
-      const allSearches = loadSavedSearches();
-      const newSearch: SavedSearch = {
-        id: `search-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        countryCode: country,
-        name: name.trim(),
-        filters: filters || {
-          keyword: '',
-          location: '',
-          shiftType: 'all',
-          minPay: 0,
-          onlyNew: false,
-        },
-        alertEnabled: alertEnabled ?? true,
-        channels: Array.isArray(channels) && channels.length > 0 ? channels : ['in_app', 'browser_push'],
-        priority: priority === 'daily_digest' ? 'daily_digest' : 'instant',
-        quietHours: quietHours || { enabled: true, startTime: '22:00', endTime: '07:00' },
-        createdAt: new Date().toISOString(),
-      };
-
-      const updatedAll = [newSearch, ...allSearches];
-      saveSavedSearches(updatedAll);
-
-      res.json({
-        success: true,
-        search: newSearch,
-        searches: updatedAll.filter(s => s.countryCode === country),
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.patch('/api/saved-searches/:id', (req: Request, res: Response) => {
-    try {
-      const { id } = req.params;
-      const country = resolveCountry(req);
-      const allSearches = loadSavedSearches();
-      const updatedAll = allSearches.map(s => (s.id === id ? { ...s, ...req.body } : s));
-      saveSavedSearches(updatedAll);
-      res.json({
-        success: true,
-        searches: updatedAll.filter(s => s.countryCode === country),
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.delete('/api/saved-searches/:id', (req: Request, res: Response) => {
-    try {
-      const { id } = req.params;
-      const country = resolveCountry(req);
-      const allSearches = loadSavedSearches();
-      const filteredAll = allSearches.filter(s => s.id !== id);
-      saveSavedSearches(filteredAll);
-      res.json({
-        success: true,
-        searches: filteredAll.filter(s => s.countryCode === country),
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 11. Backup Export & Import (Settings + Saved Searches as JSON)
-  app.get('/api/backup', (_req: Request, res: Response) => {
-    try {
-      const settings = getSanitizedClientSettings();
-      const savedSearches = loadSavedSearches();
-      res.json({
-        success: true,
-        backup: {
-          version: '2.0',
-          exportedAt: new Date().toISOString(),
-          settings,
-          savedSearches,
-        },
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.post('/api/backup/restore', (req: Request, res: Response) => {
-    try {
-      const { settings, savedSearches } = req.body;
-      if (settings && typeof settings === 'object') {
-        saveSettings(settings);
-      }
-      if (Array.isArray(savedSearches)) {
-        saveSavedSearches(savedSearches);
-      }
-      startBackgroundScheduler();
-      res.json({
-        success: true,
-        settings: getSanitizedClientSettings(),
-        searches: loadSavedSearches(loadSettings().selectedCountry),
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // 12. Alert events
-  app.get('/api/alerts', (req: Request, res: Response) => {
-    try {
-      const country = req.query.country as CountryCode | undefined;
-      res.json({ success: true, alerts: getRecentAlertEvents(country) });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  app.post('/api/alerts/clear', (_req: Request, res: Response) => {
-    try {
-      clearAlertEvents();
-      res.json({ success: true });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  // =========================================================================
-  // FRONTEND INTEGRATION (Vite in Dev, Static in Prod)
-  // =========================================================================
-  if (process.env.NODE_ENV === 'production') {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+  // 2. GET /api/jobs -> Returns UK warehouse jobs + lightweight trackedStatuses map + savedSearches + settings
+  app.get('/api/jobs', (_req, res) => {
+    const jobs = getStoredJobs();
+    const trackedStatuses = getTrackedStatuses();
+    const savedSearches = getSavedSearches();
+    const settings = getSanitizedClientSettings();
+    res.json({
+      jobs,
+      trackedStatuses,
+      savedSearches,
+      settings,
     });
-  } else {
+  });
+
+  // 3. PATCH /api/jobs/:id/status -> Updates lightweight trackedStatuses map ('none' | 'opened' | 'applied' | 'skip' | 'favourite')
+  app.patch('/api/jobs/:id/status', (req, res) => {
+    const { id } = req.params;
+    const { userStatus } = req.body as { userStatus: JobUserStatus };
+    const validStatuses: JobUserStatus[] = [
+      'none',
+      'opened',
+      'applied',
+      'skip',
+      'favourite',
+    ];
+    if (!validStatuses.includes(userStatus)) {
+      res.status(400).json({ error: 'Invalid userStatus value' });
+      return;
+    }
+    const trackedStatuses = updateJobUserStatus(id, userStatus);
+    res.json({ id, userStatus, trackedStatuses });
+  });
+
+  // 4. POST /api/manual-import -> Quick Add / Paste-to-Add a single job
+  app.post('/api/manual-import', (req, res) => {
+    const input: ManualImportInput = req.body || {};
+    const { job, trackedStatuses } = addManualJobToStorage(input);
+    res.json({
+      job,
+      jobs: getStoredJobs(),
+      trackedStatuses,
+    });
+  });
+
+  // 4b. POST /api/manual-import-bulk -> Bulk Add multiple job links (one per line)
+  app.post('/api/manual-import-bulk', (req, res) => {
+    const input: BulkManualImportInput = req.body || {};
+    const { addedJobs, trackedStatuses } = addBulkManualJobsToStorage(input);
+    res.json({
+      addedJobs,
+      addedCount: addedJobs.length,
+      jobs: getStoredJobs(),
+      trackedStatuses,
+    });
+  });
+
+  // 5. POST /api/check -> Background 10-second check endpoint
+  app.post('/api/check', async (req, res) => {
+    const simulateNewJob = Boolean(req.body?.simulateNewJob);
+    const result = await performJobCheck({ simulateNewJob });
+    res.json({
+      result,
+      settings: getSanitizedClientSettings(),
+    });
+  });
+
+  // 6. POST /api/simulate-job -> Injects a realistic UK Amazon warehouse job in Demo Mode
+  app.post('/api/simulate-job', async (_req, res) => {
+    const currentSettings = getSettings();
+    if (!currentSettings.mockMode) {
+      saveSettings({ mockMode: true });
+    }
+    const result = await performJobCheck({ simulateNewJob: true });
+    res.json({
+      result,
+      settings: getSanitizedClientSettings(),
+    });
+  });
+
+  // 7. POST /api/mark-seen -> Clears the "isNew" flag on jobs
+  app.post('/api/mark-seen', (_req, res) => {
+    const jobs = getStoredJobs().map((j) => ({ ...j, isNew: false }));
+    saveStoredJobs(jobs);
+    res.json({ success: true, jobs });
+  });
+
+  // 8. GET & PUT /api/settings -> Reads/updates simplified UK configuration
+  app.get('/api/settings', (_req, res) => {
+    res.json(getSanitizedClientSettings());
+  });
+
+  app.put('/api/settings', (req, res) => {
+    saveSettings(req.body || {});
+    res.json(getSanitizedClientSettings());
+  });
+
+  // 9. POST /api/test-telegram -> Sends a test Telegram alert
+  app.post('/api/test-telegram', async (req, res) => {
+    const stored = getSettings();
+    const providedToken =
+      typeof req.body?.telegramBotToken === 'string' &&
+      req.body.telegramBotToken.trim().length > 0 &&
+      !req.body.telegramBotToken.includes('••••')
+        ? req.body.telegramBotToken.trim()
+        : stored.telegramBotToken;
+
+    const chatId = req.body?.telegramChatId || stored.telegramChatId;
+    const sampleJob = getStoredJobs()[0] || INITIAL_UK_JOBS[0];
+
+    const response = await sendTelegramAlert(
+      providedToken || '',
+      chatId || '',
+      [sampleJob],
+      ['Test UK Alert from WarehouseWatch Settings']
+    );
+
+    if (!response.ok) {
+      res.status(400).json(response);
+      return;
+    }
+    res.json(response);
+  });
+
+  // 10. GET / POST / DELETE /api/saved-searches -> Manages UK saved searches
+  app.get('/api/saved-searches', (_req, res) => {
+    res.json(getSavedSearches());
+  });
+
+  app.post('/api/saved-searches', (req, res) => {
+    const current = getSavedSearches();
+    const incoming: SavedSearch = {
+      ...req.body,
+      id: req.body.id || `uk-search-${Date.now()}`,
+      channels: req.body.channels || ['in_app', 'browser_push'],
+      quietHours: req.body.quietHours || {
+        enabled: false,
+        startTime: '22:00',
+        endTime: '07:00',
+      },
+      createdAt: req.body.createdAt || new Date().toISOString(),
+    };
+
+    const existingIdx = current.findIndex((s) => s.id === incoming.id);
+    let updated: SavedSearch[];
+    if (existingIdx >= 0) {
+      updated = [...current];
+      updated[existingIdx] = incoming;
+    } else {
+      updated = [incoming, ...current];
+    }
+
+    saveSavedSearches(updated);
+    res.json(updated);
+  });
+
+  app.delete('/api/saved-searches/:id', (req, res) => {
+    const { id } = req.params;
+    const current = getSavedSearches();
+    const updated = current.filter((s) => s.id !== id);
+    saveSavedSearches(updated);
+    res.json(updated);
+  });
+
+  // 11. GET & POST /api/backup -> JSON backup export & import
+  app.get('/api/backup', (_req, res) => {
+    res.json(exportUserDataBackup());
+  });
+
+  app.post('/api/backup', (req, res) => {
+    try {
+      const stats = importUserDataBackup(req.body || {});
+      res.json({
+        success: true,
+        ...stats,
+        jobs: getStoredJobs(),
+        trackedStatuses: getTrackedStatuses(),
+        settings: getSanitizedClientSettings(),
+        savedSearches: getSavedSearches(),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Invalid backup file format',
+      });
+    }
+  });
+
+  // 12. POST /api/clear-data -> Clears tracked data and resets to default UK sample state
+  app.post('/api/clear-data', (_req, res) => {
+    const fresh = clearAllUserData();
+    res.json(fresh);
+  });
+
+  // Vite middleware in development, static dist in production
+  if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🚀 WarehouseWatch server running at http://localhost:${PORT}`);
+    console.log(`WarehouseWatch UK server running on http://localhost:${PORT}`);
   });
 }
 
-startAppServer().catch(err => {
-  console.error('Fatal: Failed to start WarehouseWatch server:', err);
-  process.exit(1);
-});
+startServer();

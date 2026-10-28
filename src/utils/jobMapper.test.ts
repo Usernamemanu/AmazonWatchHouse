@@ -1,92 +1,60 @@
-import test from 'node:test';
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  mapRawJobToStandard,
-  normalizeShiftType,
+  analyzePastedJobUrl,
   extractPayNumber,
   extractWarehouseCode,
-  mapJobsResponse,
+  normalizeShiftType,
+  parseBulkManualJobs,
+  parseManualJobInput,
 } from './jobMapper';
-import { COUNTRIES_CONFIG, getCountryConfig, formatPayForCountry } from '../config/countries';
 
-test('COUNTRIES_CONFIG defines United Kingdom, United States, and India with complete fields', () => {
-  assert.equal(COUNTRIES_CONFIG.length, 3);
-  const gb = getCountryConfig('GB');
-  const us = getCountryConfig('US');
-  const ind = getCountryConfig('IN');
+describe('UK WarehouseWatch URL Auto-Fill & Manual Import Parser', () => {
+  it('auto-fills site, location, pay, and shift from pasted Amazon UK job URLs', () => {
+    const analysis = analyzePastedJobUrl(
+      'https://www.jobsatamazon.co.uk/app#/jobDetail?jobId=JOB-UK-LCY2-999&shift=part-time'
+    );
+    assert.equal(analysis.jobId, 'JOB-UK-LCY2-999');
+    assert.equal(analysis.site, 'LCY2');
+    assert.equal(analysis.location, 'Tilbury, Essex');
+    assert.equal(analysis.type, 'part-time');
+    assert.equal(analysis.missingRequiredFields.length, 0);
+  });
 
-  assert.equal(gb.currencySymbol, '£');
-  assert.equal(gb.payUnit, 'hour');
-  assert.ok(gb.sampleJobs.length >= 4);
+  it('parses single Quick Add and Bulk Add job links into standard UK jobs', () => {
+    const job = parseManualJobInput({
+      url: 'https://www.jobsatamazon.co.uk/app#/jobDetail?jobId=JOB-UK-SOU1-505',
+      location: 'Southampton, Hampshire',
+      pay: '14.60',
+      type: 'full-time',
+    });
+    assert.equal(job.id, 'JOB-UK-SOU1-505');
+    assert.equal(job.site, 'SOU1');
+    assert.equal(job.pay, '£14.60/hr');
+    assert.equal(job.isManualImport, true);
 
-  assert.equal(us.currencySymbol, '$');
-  assert.equal(us.payUnit, 'hour');
-  assert.ok(us.sampleJobs.length >= 4);
+    const bulk = parseBulkManualJobs({
+      linksText: [
+        'https://www.jobsatamazon.co.uk/app#/jobDetail?jobId=JOB-UK-LCY2-111',
+        'https://www.jobsatamazon.co.uk/app#/jobDetail?jobId=JOB-UK-DSA6-222',
+      ].join('\n'),
+      defaultLocation: 'Tilbury, Essex',
+    });
+    assert.equal(bulk.length, 2);
+    assert.equal(bulk[0].site, 'LCY2');
+    assert.equal(bulk[1].site, 'DSA6');
+  });
 
-  assert.equal(ind.currencySymbol, '₹');
-  assert.equal(ind.payUnit, 'month');
-  assert.ok(ind.sampleJobs.length >= 4);
-});
-
-test('formatPayForCountry formats UK, US, and India pay strings accurately', () => {
-  assert.equal(formatPayForCountry(14.8, 'GB'), '£14.80 / hr');
-  assert.equal(formatPayForCountry(21.75, 'US'), '$21.75 / hr');
-  assert.equal(formatPayForCountry(24500, 'IN'), '₹24,500 / month');
-});
-
-test('normalizeShiftType handles diverse shift strings correctly', () => {
-  assert.equal(normalizeShiftType('Full-Time Regular'), 'full-time');
-  assert.equal(normalizeShiftType('Seasonal Associate Peak 2026'), 'seasonal');
-  assert.equal(normalizeShiftType('Great Indian Festival Festive Shift'), 'seasonal');
-  assert.equal(normalizeShiftType('Part-Time 20hrs'), 'part-time');
-  assert.equal(normalizeShiftType('Flexible Shifts / AnyTime'), 'flexible');
-  assert.equal(normalizeShiftType(undefined), 'full-time');
-});
-
-test('extractPayNumber extracts accurate floating point rates', () => {
-  assert.equal(extractPayNumber('$21.50/hr'), 21.50);
-  assert.equal(extractPayNumber('£14.80 / hr'), 14.80);
-  assert.equal(extractPayNumber('₹24,500 / month'), 24500);
-  assert.equal(extractPayNumber(20.5), 20.5);
-  assert.equal(extractPayNumber(''), 0);
-});
-
-test('extractWarehouseCode detects UK, US, and India Amazon fulfillment center codes', () => {
-  assert.equal(extractWarehouseCode('Fulfillment Associate - ONT8', 'Ontario, CA', undefined, 'US'), 'ONT8');
-  assert.equal(extractWarehouseCode('Warehouse Operative - EUKA', 'Peterborough', undefined, 'GB'), 'EUKA');
-  assert.equal(extractWarehouseCode('Process Associate - BLR5', 'Bengaluru', undefined, 'IN'), 'BLR5');
-});
-
-test('mapRawJobToStandard maps custom raw JSON objects with country localization', () => {
-  const rawUkSample = {
-    requisitionId: 'UK-REQ-500',
-    job_title: 'Fulfilment Operative - DSA6',
-    location: 'Doncaster, South Yorkshire',
-    postal_code: 'DN4 5JS',
-    schedule_type: 'Full-time Night Shift',
-    hourly_rate: 14.65,
-  };
-
-  const ukJob = mapRawJobToStandard(rawUkSample, 'GB');
-  assert.equal(ukJob.id, 'UK-REQ-500');
-  assert.equal(ukJob.countryCode, 'GB');
-  assert.equal(ukJob.currencySymbol, '£');
-  assert.equal(ukJob.pay, '£14.65 / hr');
-  assert.equal(ukJob.warehouseCode, 'DSA6');
-  assert.ok(ukJob.url.includes('jobsatamazon.co.uk'));
-});
-
-test('mapJobsResponse extracts arrays from object containers', () => {
-  const payload = {
-    total: 2,
-    jobs: [
-      { id: '1', title: 'Warehouse Worker 1', location: 'Tilbury', pay: '£14.50' },
-      { id: '2', title: 'Warehouse Worker 2', location: 'Dartford', pay: '£15.10' },
-    ],
-  };
-
-  const jobs = mapJobsResponse(payload, 'GB');
-  assert.equal(jobs.length, 2);
-  assert.equal(jobs[0].countryCode, 'GB');
-  assert.equal(jobs[1].payAmount, 15.10);
+  it('normalizes UK shift types and extracts site codes & pay numbers', () => {
+    assert.equal(normalizeShiftType('Weekend Part-Time'), 'part-time');
+    assert.equal(normalizeShiftType('Seasonal Peak'), 'seasonal');
+    assert.equal(normalizeShiftType('FlexTime'), 'flexible');
+    assert.equal(extractWarehouseCode('Operative - EUKA', 'Peterborough'), 'EUKA');
+    assert.equal(extractPayNumber('£15.10/hr'), 15.1);
+  });
 });

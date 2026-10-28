@@ -1,0 +1,48 @@
+{
+  "mockMode": true,
+  "sourceUrl": "https://www.amazon.jobs/en-gb/search.json?category[]=fulfillment-operations&country=GBR",
+  "httpMethod": "GET",
+  "contentType": "application/json",
+  "postBody": "{\n  \"locale\": \"en-GB\",\n  \"country\": \"GBR\",\n  \"keyword\": \"{{keyword}}\",\n  \"lat\": \"{{lat}}\",\n  \"lng\": \"{{lng}}\",\n  \"radiusMiles\": \"{{radiusMiles}}\"\n}",
+  "graphqlMode": false,
+  "graphqlQuery": "query searchJobCardsByLocation($searchJobRequest: SearchJobRequest!) {\n  searchJobCardsByLocation(searchJobRequest: $searchJobRequest) {\n    nextToken\n    jobCards {\n      jobId\n      jobTitle\n      locationName\n      city\n      postalCode\n      scheduleType\n      totalPayRateMin\n      totalPayRateMax\n      currencyCode\n    }\n  }\n}",
+  "graphqlVariables": "{\n  \"searchJobRequest\": {\n    \"locale\": \"en-GB\",\n    \"country\": \"United Kingdom\",\n    \"keyWords\": \"{{keyword}}\",\n    \"distance\": {\n      \"value\": \"{{radiusMiles}}\",\n      \"unit\": \"MILES\"\n    },\n    \"coordinates\": {\n      \"lat\": \"{{lat}}\",\n      \"lng\": \"{{lng}}\"\n    },\n    \"pageSize\": 50\n  }\n}",
+  "responsePath": "data.searchJobCardsByLocation.jobCards",
+  "fieldMapping": {
+    "id": "jobId, id, requisitionId, job_id",
+    "title": "jobTitle, title, normalizedTitle, posting_title",
+    "location": "locationName, location, city, town",
+    "lat": "lat, latitude, coordinates.lat",
+    "lng": "lng, longitude, coordinates.lng",
+    "type": "scheduleType, type, shiftType, employment_type",
+    "pay": "payRate, totalPayRateMin, pay, wage, hourly_rate",
+    "url": "jobUrl, url, applyUrl, job_path"
+  },
+  "activeSearchContext": {
+    "lat": 51.4614,
+    "lng": 0.3648,
+    "radiusMiles": 15,
+    "keyword": "",
+    "locationQuery": "Tilbury"
+  },
+  "customHeaders": {
+    "Accept": "application/json",
+    "Accept-Language": "en-GB,en;q=0.9"
+  },
+  "autoRefreshEnabled": true,
+  "refreshIntervalSeconds": 10,
+  "reminderEnabled": false,
+  "reminderIntervalMinutes": 30,
+  "telegramBotToken": "",
+  "telegramChatId": "",
+  "telegramAlertsEnabled": false,
+  "browserPushEnabled": true,
+  "soundEnabled": true,
+  "quietHours": {
+    "enabled": false,
+    "startTime": "22:00",
+    "endTime": "07:00"
+  },
+  "lastCheckedAt": "2026-10-28T00:56:35.956Z",
+  "lastCheckStatus": "success"
+}

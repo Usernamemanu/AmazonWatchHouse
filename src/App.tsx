@@ -3,903 +3,1161 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useCallback, useDeferredValue, useRef } from 'react';
-import { Header, NavTab } from './components/Header';
-import { JobCard } from './components/JobCard';
-import { FiltersBar } from './components/FiltersBar';
-import { SavedSearchesModal } from './components/SavedSearchesModal';
-import { SavedSearchesView } from './components/SavedSearchesView';
-import { HistoryView } from './components/HistoryView';
-import { SettingsView } from './components/SettingsView';
-import { DevToolsGuideModal } from './components/DevToolsGuideModal';
-import { AlertBanner } from './components/AlertBanner';
-import { WelcomeCountryModal } from './components/WelcomeCountryModal';
-import { FavouritesView } from './components/FavouritesView';
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
-  Job,
-  FilterOptions,
-  SavedSearch,
-  AppSettings,
-  CountryCode,
-  SortOption,
-  JobUserStatus,
-  AlertChannel,
-  AlertPriority,
-  QuietHoursConfig,
-} from './types/job';
-import { filterJobs, sortJobs, calculateDashboardStats } from './utils/filterJobs';
-import { getCountryConfig } from './config/countries';
-import { playAlertSound } from './utils/audioAlert';
-import { showBrowserNotification } from './utils/browserNotifications';
-import {
-  RotateCcw,
-  Sparkles,
-  CheckCircle,
-  FilterX,
-  Zap,
-  AlertTriangle,
+  AlertCircle,
+  ArrowUp,
+  BellRing,
+  Bookmark,
   Briefcase,
-  TrendingUp,
-  MapPin,
-  Sliders,
+  Compass,
+  ExternalLink,
+  Plus,
+  Settings as SettingsIcon,
+  Sparkles,
 } from 'lucide-react';
+import {
+  AppSettings,
+  BulkManualImportInput,
+  CheckResult,
+  FilterOptions,
+  Job,
+  JobSegment,
+  JobUserStatus,
+  ManualImportInput,
+  SavedSearch,
+  SearchPlaceholderContext,
+  SortOption,
+  TrackedJobStatusMap,
+} from './types/job';
+import {
+  DEFAULT_UK_SAVED_SEARCHES,
+  INITIAL_UK_JOBS,
+  OFFICIAL_UK_ALERTS_URL,
+} from './config/ukData';
+import {
+  PAGE_SIZE,
+  attachJobDistances,
+  calculateVirtualWindow,
+  computeSegmentCounts,
+  filterJobs,
+  filterJobsBySegment,
+  filterJobsWithNearestFallback,
+  filterUnalertedJobs,
+  getJobTrackedStatus,
+  isWithinQuietHours,
+  paginateJobs,
+  resolveUkLocationCoordinates,
+  sortJobs,
+  updateTrackedStatusMap,
+} from './utils/filterJobs';
+import { DEFAULT_SEARCH_CONTEXT } from './utils/jobMapper';
+import { playAlertSound } from './utils/audioAlert';
+import { Header } from './components/Header';
+import { FiltersBar } from './components/FiltersBar';
+import { JobCard } from './components/JobCard';
 
-const COUNTRY_STORAGE_KEY = 'ww_selected_country';
-const ONBOARDED_STORAGE_KEY = 'ww_country_onboarded';
-const THEME_STORAGE_KEY = 'ww_theme';
+// Lazy-load non-essential screens (Settings & Manual Import modal)
+const LazySettingsView = lazy(() => import('./components/SettingsView'));
+const LazyManualImportModal = lazy(
+  () => import('./components/ManualImportModal')
+);
 
-function getInitialCountry(): CountryCode {
+const CACHE_JOBS_KEY = 'ww_uk_cached_jobs_v4';
+const CACHE_STATUSES_KEY = 'ww_uk_tracked_statuses_v4';
+const CACHE_SAVED_SEARCHES_KEY = 'ww_uk_saved_searches_v4';
+const LAST_FILTERS_KEY = 'ww_uk_last_filters_v4';
+const ALERTED_IDS_KEY = 'ww_uk_alerted_ids_v4';
+
+const DEFAULT_FILTERS: FilterOptions = {
+  keyword: '',
+  locationQuery: '',
+  userLat: undefined,
+  userLng: undefined,
+  userLocationLabel: undefined,
+  radiusMiles: 15,
+  shiftType: 'all',
+  minPay: 0,
+  onlyNew: false,
+};
+
+function readLocalCache<T>(key: string, fallback: T): T {
   try {
-    const saved = localStorage.getItem(COUNTRY_STORAGE_KEY);
-    if (saved === 'GB' || saved === 'US' || saved === 'IN') {
-      return saved;
-    }
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
   } catch {
-    // ignore storage errors
-  }
-  return 'GB'; // Default: United Kingdom
-}
-
-function shouldShowWelcomeModal(): boolean {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') return false;
-    return localStorage.getItem(ONBOARDED_STORAGE_KEY) !== '1';
-  } catch {
-    return false;
+    return fallback;
   }
 }
 
 export default function App() {
-  const [currentTab, setCurrentTab] = useState<NavTab>('dashboard');
-  const [selectedCountry, setSelectedCountry] = useState<CountryCode>(getInitialCountry);
-  const [isWelcomeOpen, setIsWelcomeOpen] = useState<boolean>(shouldShowWelcomeModal);
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    try {
-      return localStorage.getItem(THEME_STORAGE_KEY) === 'light' ? 'light' : 'dark';
-    } catch {
-      return 'dark';
-    }
-  });
+  // Instant startup from cached state
+  const [visibleJobs, setVisibleJobs] = useState<Job[]>(() =>
+    readLocalCache<Job[]>(CACHE_JOBS_KEY, INITIAL_UK_JOBS)
+  );
+  const [queuedNewJobs, setQueuedNewJobs] = useState<Job[]>([]);
+  // Store ONLY IDs and status flags for tracked jobs
+  const [trackedStatuses, setTrackedStatuses] = useState<TrackedJobStatusMap>(
+    () => readLocalCache<TrackedJobStatusMap>(CACHE_STATUSES_KEY, {})
+  );
+  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>(() =>
+    readLocalCache<SavedSearch[]>(
+      CACHE_SAVED_SEARCHES_KEY,
+      DEFAULT_UK_SAVED_SEARCHES
+    )
+  );
+  const [filters, setFilters] = useState<FilterOptions>(() => ({
+    ...DEFAULT_FILTERS,
+    ...readLocalCache<Partial<FilterOptions>>(LAST_FILTERS_KEY, {}),
+  }));
+  const [sortBy, setSortBy] = useState<SortOption>('nearest');
+  const [activeSegment, setActiveSegment] = useState<JobSegment>('all');
 
-  // Per-country job cache for instant switching
-  const jobsCacheRef = useRef<Partial<Record<CountryCode, Job[]>>>({});
-
-  // Core Data States
-  const [jobs, setJobs] = useState<Job[]>([]);
-  const [historyJobs, setHistoryJobs] = useState<Job[]>([]);
-  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
-    selectedCountry: 'GB',
+    defaultPostcode: 'RM18',
     mockMode: true,
-    sourceUrl: getCountryConfig('GB').jobsSourceUrl,
-    customHeaders: {},
-    countryEndpoints: {
-      GB: { sourceUrl: getCountryConfig('GB').jobsSourceUrl, customHeaders: {} },
-      US: { sourceUrl: getCountryConfig('US').jobsSourceUrl, customHeaders: {} },
-      IN: { sourceUrl: getCountryConfig('IN').jobsSourceUrl, customHeaders: {} },
-    },
-    checkIntervalMinutes: 10,
-    telegramChatId: '',
-    telegramAlertsEnabled: false,
-    browserPushEnabled: true,
+    autoRefreshEnabled: true,
+    refreshIntervalSeconds: 10,
     soundEnabled: true,
-    quietHours: { enabled: true, startTime: '22:00', endTime: '07:00' },
-    lastCheckedAt: null,
-    lastCheckStatus: 'idle',
-    autoCheckEnabled: true,
+    browserPushEnabled: true,
+    telegramAlertsEnabled: false,
+    telegramChatId: '',
+    quietHours: {
+      enabled: false,
+      startTime: '22:00',
+      endTime: '07:00',
+    },
+    lastCheckedAt: new Date().toISOString(),
   });
 
-  // UI States
-  const [isLoadingJobs, setIsLoadingJobs] = useState(true);
-  const [isChecking, setIsChecking] = useState(false);
-  const [isSimulating, setIsSimulating] = useState(false);
-  const [isSaveModalOpen, setIsSaveModalOpen] = useState(false);
-  const [activeAlert, setActiveAlert] = useState<{ message: string; jobs: Job[] } | null>(null);
-  const [liveModeWarning, setLiveModeWarning] = useState<string | null>(null);
-  const [installPrompt, setInstallPrompt] = useState<any>(null);
+  // UI view state
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isManualImportOpen, setIsManualImportOpen] = useState(false);
+  const [isSavedDropdownOpen, setIsSavedDropdownOpen] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // View & Sort States
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
-  const [sortBy, setSortBy] = useState<SortOption>('newest');
+  // Pagination (20 per page) + Virtualisation state
+  const [pagesLoaded, setPagesLoaded] = useState(1);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(
+    typeof window !== 'undefined' ? window.innerHeight : 900
+  );
 
-  // Filter States
-  const [filters, setFilters] = useState<FilterOptions>({
-    keyword: '',
-    location: '',
-    shiftType: 'all',
-    minPay: 0,
-    onlyNew: false,
-  });
+  // Tab visibility & scroll activity flags for pausing the 10-second background check
+  const [isTabHidden, setIsTabHidden] = useState(
+    typeof document !== 'undefined' ? document.hidden : false
+  );
+  const [isScrolling, setIsScrolling] = useState(false);
 
-  // Debounced filters for instant input feel
-  const deferredFilters = useDeferredValue(filters);
-  const countryCfg = getCountryConfig(selectedCountry);
+  const visibleJobIdsRef = useRef<Set<string>>(
+    new Set(visibleJobs.map((j) => j.id))
+  );
+  const queuedJobIdsRef = useRef<Set<string>>(new Set());
+  const scrollTimeoutRef = useRef<number | null>(null);
+  const infiniteScrollSentinelRef = useRef<HTMLDivElement>(null);
 
-  // Listen for PWA beforeinstallprompt
+  // Persist lightweight caches so the app opens instantly on next visit
   useEffect(() => {
-    const handleBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setInstallPrompt(e);
-    };
-    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
-    return () => window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
-  }, []);
-
-  const handleInstallApp = async () => {
-    if (!installPrompt) return;
-    installPrompt.prompt();
-    const { outcome } = await installPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setInstallPrompt(null);
-    }
-  };
-
-  // Fetch data for a specific country
-  const fetchCountryData = useCallback(async (country: CountryCode, showSkeleton = false) => {
-    if (showSkeleton && !jobsCacheRef.current[country]) {
-      setIsLoadingJobs(true);
-    } else if (jobsCacheRef.current[country]) {
-      setJobs(jobsCacheRef.current[country]!);
-    }
-
     try {
-      const [jobsRes, historyRes, searchesRes, settingsRes] = await Promise.all([
-        fetch(`/api/jobs?country=${country}`).then(r => r.json()),
-        fetch(`/api/history?country=${country}`).then(r => r.json()),
-        fetch(`/api/saved-searches?country=${country}`).then(r => r.json()),
-        fetch('/api/settings').then(r => r.json()),
-      ]);
-
-      if (jobsRes.success) {
-        jobsCacheRef.current[country] = jobsRes.jobs;
-        setJobs(jobsRes.jobs);
-      }
-      if (historyRes.success) setHistoryJobs(historyRes.jobs);
-      if (searchesRes.success) setSavedSearches(searchesRes.searches);
-      if (settingsRes.success) setSettings(settingsRes.settings);
-    } catch (err) {
-      console.error('Failed to load country data', err);
-    } finally {
-      setIsLoadingJobs(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchCountryData(selectedCountry, true);
-  }, [selectedCountry, fetchCountryData]);
-
-  // Handle country switching
-  const handleChangeCountry = async (newCountry: CountryCode) => {
-    setSelectedCountry(newCountry);
-    try {
-      localStorage.setItem(COUNTRY_STORAGE_KEY, newCountry);
+      localStorage.setItem(CACHE_JOBS_KEY, JSON.stringify(visibleJobs));
     } catch {
-      // ignore storage error
+      // ignore storage quota errors
     }
-    // Reset filters so minPay and location match the new country's scale
-    setFilters({
-      keyword: '',
-      location: '',
-      shiftType: 'all',
-      minPay: 0,
-      onlyNew: false,
-    });
-    await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ selectedCountry: newCountry }),
-    });
-    await fetchCountryData(newCountry, true);
-  };
-
-  const handleConfirmWelcome = () => {
-    try {
-      localStorage.setItem(ONBOARDED_STORAGE_KEY, '1');
-      localStorage.setItem(COUNTRY_STORAGE_KEY, selectedCountry);
-    } catch {
-      // ignore
-    }
-    setIsWelcomeOpen(false);
-  };
-
-  const handleToggleTheme = () => {
-    const next = theme === 'dark' ? 'light' : 'dark';
-    setTheme(next);
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch {
-      // ignore
-    }
-  };
-
-  // Visible active jobs on Dashboard (excludes jobs marked "not_interested")
-  const visibleJobs = useMemo(() => {
-    return jobs.filter(j => j.userStatus !== 'not_interested');
-  }, [jobs]);
-
-  const filteredAndSortedJobs = useMemo(() => {
-    const matched = filterJobs(visibleJobs, deferredFilters);
-    return sortJobs(matched, sortBy);
-  }, [visibleJobs, deferredFilters, sortBy]);
-
-  const dashboardStats = useMemo(() => {
-    return calculateDashboardStats(visibleJobs, selectedCountry);
-  }, [visibleJobs, selectedCountry]);
-
-  const newJobsCount = useMemo(() => {
-    return visibleJobs.filter(j => j.isNew).length;
   }, [visibleJobs]);
 
-  const newFilteredCount = useMemo(() => {
-    return filteredAndSortedJobs.filter(j => j.isNew).length;
-  }, [filteredAndSortedJobs]);
-
-  const favouritesAndAppliedCount = useMemo(() => {
-    return jobs.filter(j => j.userStatus === 'favourite' || j.userStatus === 'applied').length;
-  }, [jobs]);
-
-  // Update Job User Status (Favourite / Applied / Not Interested)
-  const handleUpdateJobStatus = async (jobId: string, status: JobUserStatus) => {
-    setJobs(prev => prev.map(j => (j.id === jobId ? { ...j, userStatus: status } : j)));
+  useEffect(() => {
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/status`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ country: selectedCountry, status }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        jobsCacheRef.current[selectedCountry] = data.jobs;
-        setJobs(data.jobs);
-        setHistoryJobs(data.allJobs);
-      }
-    } catch (err) {
-      console.error('Failed to update job status', err);
+      localStorage.setItem(CACHE_STATUSES_KEY, JSON.stringify(trackedStatuses));
+    } catch {
+      // ignore storage quota errors
     }
-  };
+  }, [trackedStatuses]);
 
-  // Manual Check Now trigger
-  const handleCheckNow = async () => {
+  useEffect(() => {
     try {
-      setIsChecking(true);
-      const res = await fetch('/api/check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ country: selectedCountry }),
-      });
-      const data = await res.json();
+      localStorage.setItem(
+        CACHE_SAVED_SEARCHES_KEY,
+        JSON.stringify(savedSearches)
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [savedSearches]);
 
-      if (data.success && data.result) {
-        const newCount = data.result.newJobsCount;
-        await fetchCountryData(selectedCountry, false);
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAST_FILTERS_KEY, JSON.stringify(filters));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [filters]);
 
-        if (newCount > 0) {
-          if (settings.soundEnabled) playAlertSound();
-          if (settings.browserPushEnabled && data.result.newJobs?.[0]) {
-            showBrowserNotification(data.result.newJobs[0]);
-          }
-          setActiveAlert({
-            message: `Found ${newCount} new ${countryCfg.name} warehouse listing${newCount === 1 ? '' : 's'}!`,
-            jobs: data.result.newJobs || [],
-          });
+  // Reset pagination to page 1 when filters, segment, or sort order changes
+  useEffect(() => {
+    setPagesLoaded(1);
+  }, [filters, activeSegment, sortBy]);
+
+  // Monitor browser tab visibility (pause 10s check when tab is hidden)
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      setIsTabHidden(document.hidden);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () =>
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, []);
+
+  // Monitor scroll activity (pause 10s check while scrolling + update virtual window)
+  useEffect(() => {
+    const handleScroll = () => {
+      setIsScrolling(true);
+      setScrollTop(window.scrollY);
+      if (scrollTimeoutRef.current) {
+        window.clearTimeout(scrollTimeoutRef.current);
+      }
+      scrollTimeoutRef.current = window.setTimeout(() => {
+        setIsScrolling(false);
+      }, 800);
+    };
+
+    const handleResize = () => {
+      setViewportHeight(window.innerHeight);
+    };
+
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('resize', handleResize, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, []);
+
+  // Initial sync with server
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/jobs');
+        if (!res.ok) throw new Error('Unable to load jobs from server.');
+        const data = await res.json();
+        if (cancelled) return;
+
+        if (Array.isArray(data.jobs) && data.jobs.length > 0) {
+          setVisibleJobs(data.jobs);
+          visibleJobIdsRef.current = new Set(data.jobs.map((j: Job) => j.id));
+        }
+        if (data.trackedStatuses && typeof data.trackedStatuses === 'object') {
+          setTrackedStatuses(data.trackedStatuses);
+        }
+        if (Array.isArray(data.savedSearches)) {
+          setSavedSearches(data.savedSearches);
+        }
+        if (data.settings) {
+          setSettings(data.settings);
+        }
+        setErrorMessage(null);
+      } catch {
+        // Keep cached jobs on screen if offline
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Compute current search coordinates ({{lat}}, {{lng}}) from filters or default postcode
+  const currentSearchContext = useMemo<SearchPlaceholderContext>(() => {
+    if (
+      typeof filters.userLat === 'number' &&
+      typeof filters.userLng === 'number'
+    ) {
+      return {
+        lat: filters.userLat,
+        lng: filters.userLng,
+        radiusMiles: filters.radiusMiles || 15,
+        keyword: filters.keyword || '',
+        locationQuery:
+          filters.userLocationLabel || filters.locationQuery || 'My Location',
+      };
+    }
+
+    const queryToResolve =
+      filters.locationQuery.trim() || settings.defaultPostcode || 'RM18';
+    const resolved = resolveUkLocationCoordinates(queryToResolve);
+
+    return {
+      lat: resolved?.lat ?? DEFAULT_SEARCH_CONTEXT.lat,
+      lng: resolved?.lng ?? DEFAULT_SEARCH_CONTEXT.lng,
+      radiusMiles: filters.radiusMiles || 15,
+      keyword: filters.keyword || '',
+      locationQuery: resolved?.town || queryToResolve,
+    };
+  }, [
+    filters.userLat,
+    filters.userLng,
+    filters.userLocationLabel,
+    filters.locationQuery,
+    filters.radiusMiles,
+    filters.keyword,
+    settings.defaultPostcode,
+  ]);
+
+  // Trigger sound + browser push notification when new jobs match saved searches
+  const triggerNewJobsAlert = useCallback(
+    (
+      freshJobs: Job[],
+      currentSearches: SavedSearch[],
+      currentSettings: AppSettings
+    ) => {
+      if (freshJobs.length === 0) return;
+
+      const alreadyAlerted = readLocalCache<string[]>(ALERTED_IDS_KEY, []);
+      const unalertedJobs = filterUnalertedJobs(freshJobs, alreadyAlerted);
+      if (unalertedJobs.length === 0) return;
+
+      const nextAlerted = Array.from(
+        new Set([...alreadyAlerted, ...unalertedJobs.map((j) => j.id)])
+      );
+      try {
+        localStorage.setItem(ALERTED_IDS_KEY, JSON.stringify(nextAlerted));
+      } catch {
+        // ignore
+      }
+
+      if (isWithinQuietHours(currentSettings.quietHours)) return;
+
+      const activeAlertSearches = currentSearches.filter((s) => s.alertEnabled);
+      let matchedJobs = unalertedJobs;
+
+      if (activeAlertSearches.length > 0) {
+        const matchedMap = new Map<string, Job>();
+        for (const search of activeAlertSearches) {
+          if (isWithinQuietHours(search.quietHours)) continue;
+          const matches = filterJobs(unalertedJobs, search.filters);
+          matches.forEach((m) => matchedMap.set(m.id, m));
+        }
+        if (matchedMap.size > 0) {
+          matchedJobs = Array.from(matchedMap.values());
         }
       }
-    } catch (err) {
-      console.error('Manual check failed', err);
-    } finally {
-      setIsChecking(false);
-    }
+
+      if (currentSettings.soundEnabled) {
+        playAlertSound();
+      }
+
+      if (
+        currentSettings.browserPushEnabled &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        const first = matchedJobs[0];
+        new Notification(`WarehouseWatch: ${matchedJobs.length} new UK job(s)`, {
+          body: `${first.title} — ${first.location} (${first.site}) · ${first.pay}`,
+        });
+      }
+    },
+    []
+  );
+
+  // Enqueue discovered jobs into the staging banner without moving the visible list
+  const enqueueDiscoveredJobs = useCallback(
+    (
+      incomingJobs: Job[],
+      currentSearches: SavedSearch[],
+      currentSettings: AppSettings
+    ) => {
+      const brandNew: Job[] = [];
+      for (const job of incomingJobs) {
+        if (
+          !visibleJobIdsRef.current.has(job.id) &&
+          !queuedJobIdsRef.current.has(job.id)
+        ) {
+          queuedJobIdsRef.current.add(job.id);
+          brandNew.push({ ...job, isNew: true });
+        }
+      }
+
+      if (brandNew.length > 0) {
+        setQueuedNewJobs((prev) => [...brandNew, ...prev]);
+        triggerNewJobsAlert(brandNew, currentSearches, currentSettings);
+      }
+    },
+    [triggerNewJobsAlert]
+  );
+
+  // Reveal staged jobs only when the user taps the "X new, tap to show" banner
+  const handleRevealQueuedJobs = () => {
+    if (queuedNewJobs.length === 0) return;
+
+    setVisibleJobs((prev) => {
+      const existingIds = new Set(prev.map((j) => j.id));
+      const uniqueQueued = queuedNewJobs.filter((j) => !existingIds.has(j.id));
+      const merged = [...uniqueQueued, ...prev];
+      visibleJobIdsRef.current = new Set(merged.map((j) => j.id));
+      return merged;
+    });
+
+    queuedJobIdsRef.current.clear();
+    setQueuedNewJobs([]);
   };
 
-  // Simulate New Job listing (Demo Mode only)
-  const handleSimulateJob = async () => {
+  // 10-second background check (pauses when browser tab is hidden or user is scrolling)
+  useEffect(() => {
+    if (!settings.autoRefreshEnabled || isTabHidden || isScrolling) {
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      if (document.hidden || isScrolling) return;
+      try {
+        const res = await fetch('/api/jobs');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (Array.isArray(data.jobs)) {
+          enqueueDiscoveredJobs(
+            data.jobs,
+            savedSearches,
+            data.settings || settings
+          );
+        }
+      } catch {
+        // Silent background poll failure
+      }
+    }, 10000);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    settings,
+    savedSearches,
+    isTabHidden,
+    isScrolling,
+    enqueueDiscoveredJobs,
+  ]);
+
+  // Simulate new job (stages into "X new, tap to show" banner so user can test without list jumping)
+  const handleSimulateNewJob = async () => {
     try {
-      setIsSimulating(true);
+      setErrorMessage(null);
       const res = await fetch('/api/simulate-job', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ country: selectedCountry }),
       });
-      const data = await res.json();
+      if (!res.ok) throw new Error('Could not simulate a new UK job.');
+      const data: { result: CheckResult; settings: AppSettings } =
+        await res.json();
+      if (data.settings) setSettings(data.settings);
+      if (data.result?.allActiveJobs) {
+        enqueueDiscoveredJobs(
+          data.result.allActiveJobs,
+          savedSearches,
+          data.settings || settings
+        );
+      }
+    } catch {
+      setErrorMessage('Could not simulate a new job. Please try again.');
+    }
+  };
 
-      if (data.success && data.job) {
-        await fetchCountryData(selectedCountry, false);
-        if (settings.soundEnabled) playAlertSound();
-        if (settings.browserPushEnabled) {
-          showBrowserNotification(data.job);
-        }
-        setActiveAlert({
-          message: `New ${countryCfg.name} Job Alert: ${data.job.title}`,
-          jobs: [data.job],
+  // Update lightweight tracked status map (Opened, Applied, Skip, Favourite)
+  const handleJobStatusChange = useCallback(
+    async (jobId: string, nextStatus: JobUserStatus) => {
+      setTrackedStatuses((prev) =>
+        updateTrackedStatusMap(prev, jobId, nextStatus)
+      );
+      try {
+        await fetch(`/api/jobs/${encodeURIComponent(jobId)}/status`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userStatus: nextStatus }),
+        });
+      } catch {
+        // Local cache already updated
+      }
+    },
+    []
+  );
+
+  // Quick Add single job
+  const handleManualImportJob = async (input: ManualImportInput) => {
+    try {
+      setErrorMessage(null);
+      const res = await fetch('/api/manual-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      if (!res.ok) throw new Error('Failed to add job.');
+      const data = await res.json();
+      if (data.job) {
+        setVisibleJobs((prev) => {
+          const filtered = prev.filter((j) => j.id !== data.job.id);
+          const next = [data.job, ...filtered];
+          visibleJobIdsRef.current = new Set(next.map((j) => j.id));
+          return next;
         });
       }
-    } catch (err) {
-      console.error('Simulate failed', err);
-    } finally {
-      setIsSimulating(false);
+      if (data.trackedStatuses) {
+        setTrackedStatuses(data.trackedStatuses);
+      }
+    } catch {
+      setErrorMessage('Failed to add job. Please check your input and try again.');
     }
   };
 
-  // One-click Demo Mode vs Live Mode toggle
-  const handleToggleMockMode = async () => {
-    const nextMock = !settings.mockMode;
-    setSettings(prev => ({ ...prev, mockMode: nextMock }));
-    if (!nextMock) {
-      setLiveModeWarning(
-        `Switched to Live Mode for ${countryCfg.name}. Ensure a valid JSON endpoint URL is configured in Settings.`
-      );
-      setTimeout(() => setLiveModeWarning(null), 6000);
-    } else {
-      setLiveModeWarning(null);
-    }
-    await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mockMode: nextMock }),
-    });
-  };
-
-  // Sound toggle
-  const handleToggleSound = async () => {
-    const updatedSound = !settings.soundEnabled;
-    setSettings(prev => ({ ...prev, soundEnabled: updatedSound }));
-    if (updatedSound) {
-      playAlertSound();
-    }
-    await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ soundEnabled: updatedSound }),
-    });
-  };
-
-  // Save Search handler
-  const handleSaveSearch = async (
-    name: string,
-    alertEnabled: boolean,
-    channels: AlertChannel[],
-    priority: AlertPriority,
-    quietHours: QuietHoursConfig
-  ) => {
-    const res = await fetch('/api/saved-searches', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        countryCode: selectedCountry,
-        name,
-        filters,
-        alertEnabled,
-        channels,
-        priority,
-        quietHours,
-      }),
-    });
-    const data = await res.json();
-    if (data.success) {
-      setSavedSearches(data.searches);
-    } else {
-      throw new Error(data.error);
+  // Bulk Add multiple job links
+  const handleBulkManualImportJobs = async (input: BulkManualImportInput) => {
+    try {
+      setErrorMessage(null);
+      const res = await fetch('/api/manual-import-bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      if (!res.ok) throw new Error('Failed to import jobs.');
+      const data = await res.json();
+      if (Array.isArray(data.addedJobs) && data.addedJobs.length > 0) {
+        setVisibleJobs((prev) => {
+          const newIds = new Set(data.addedJobs.map((j: Job) => j.id));
+          const filtered = prev.filter((j) => !newIds.has(j.id));
+          const next = [...data.addedJobs, ...filtered];
+          visibleJobIdsRef.current = new Set(next.map((j) => j.id));
+          return next;
+        });
+      }
+      if (data.trackedStatuses) {
+        setTrackedStatuses(data.trackedStatuses);
+      }
+    } catch {
+      setErrorMessage('Failed to bulk import job links.');
     }
   };
 
-  const handleUpdateSavedSearch = async (id: string, patch: Partial<SavedSearch>) => {
-    const res = await fetch(`/api/saved-searches/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...patch, country: selectedCountry }),
-    });
-    const data = await res.json();
-    if (data.success) {
-      setSavedSearches(data.searches);
+  // Saved Searches handlers
+  const handleSaveCurrentSearch = async (name: string) => {
+    const resolved =
+      filters.userLat !== undefined
+        ? null
+        : resolveUkLocationCoordinates(filters.locationQuery);
+
+    const savedFilters: FilterOptions = {
+      ...filters,
+      userLat: filters.userLat ?? resolved?.lat,
+      userLng: filters.userLng ?? resolved?.lng,
+      userLocationLabel: filters.userLocationLabel ?? resolved?.label,
+    };
+
+    try {
+      const res = await fetch('/api/saved-searches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          filters: savedFilters,
+          alertEnabled: true,
+          channels: ['in_app', 'browser_push', 'telegram'],
+          quietHours: settings.quietHours,
+        }),
+      });
+      if (res.ok) {
+        const updated = await res.json();
+        setSavedSearches(updated);
+      }
+    } catch {
+      setErrorMessage('Could not save search.');
     }
   };
 
-  const handleDeleteSearch = async (id: string) => {
-    const res = await fetch(`/api/saved-searches/${id}?country=${selectedCountry}`, {
-      method: 'DELETE',
-    });
-    const data = await res.json();
-    if (data.success) {
-      setSavedSearches(data.searches);
+  const handleDeleteSavedSearch = async (id: string) => {
+    try {
+      const res = await fetch(`/api/saved-searches/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        const updated = await res.json();
+        setSavedSearches(updated);
+      }
+    } catch {
+      setErrorMessage('Could not delete saved search.');
     }
   };
 
   const handleApplySavedSearch = (search: SavedSearch) => {
     setFilters(search.filters);
-    setCurrentTab('dashboard');
+    setIsSettingsOpen(false);
   };
 
-  const handleMarkAllViewed = async () => {
-    try {
-      await fetch('/api/mark-viewed', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ country: selectedCountry }),
-      });
-      setJobs(prev => prev.map(j => ({ ...j, isNew: false })));
-      setActiveAlert(null);
-    } catch (e) {
-      console.error('Failed to mark jobs viewed', e);
-    }
-  };
-
+  // Settings handlers
   const handleSaveSettings = async (updated: Partial<AppSettings>) => {
-    const res = await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updated),
-    });
-    const data = await res.json();
-    if (data.success) {
-      setSettings(data.settings);
-    } else {
-      throw new Error(data.error || 'Failed to update settings');
+    try {
+      setErrorMessage(null);
+      const res = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      });
+      if (res.ok) {
+        const nextSettings = await res.json();
+        setSettings(nextSettings);
+      }
+    } catch {
+      setErrorMessage('Could not save settings.');
     }
-  };
-
-  const handleTestTelegram = async (botToken: string, chatId: string) => {
-    const res = await fetch('/api/test-telegram', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ botToken, chatId }),
-    });
-    return res.json();
-  };
-
-  const handleTestEndpoint = async (
-    country: CountryCode,
-    sourceUrl: string,
-    customHeaders: Record<string, string>
-  ) => {
-    const res = await fetch('/api/test-endpoint', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ country, sourceUrl, customHeaders }),
-    });
-    const data = await res.json();
-    return data.testResult;
   };
 
   const handleExportBackup = async () => {
-    const res = await fetch('/api/backup');
-    const data = await res.json();
-    if (data.success && data.backup) {
-      const blob = new Blob([JSON.stringify(data.backup, null, 2)], {
+    try {
+      const res = await fetch('/api/backup');
+      const data = await res.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
         type: 'application/json',
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `warehousewatch-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `warehousewatch-uk-backup-${new Date()
+        .toISOString()
+        .slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+    } catch {
+      setErrorMessage('Could not export backup.');
     }
   };
 
-  const handleImportBackup = async (jsonContent: string) => {
-    const parsed = JSON.parse(jsonContent);
-    const res = await fetch('/api/backup/restore', {
+  const handleImportBackup = async (file: File) => {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const res = await fetch('/api/backup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(parsed),
     });
+    if (!res.ok) throw new Error('Invalid backup');
     const data = await res.json();
-    if (data.success) {
-      setSettings(data.settings);
-      setSavedSearches(data.searches);
-      await fetchCountryData(selectedCountry, false);
-    } else {
-      throw new Error(data.error || 'Restore failed');
+    if (Array.isArray(data.jobs)) {
+      setVisibleJobs(data.jobs);
+      visibleJobIdsRef.current = new Set(data.jobs.map((j: Job) => j.id));
+    }
+    if (data.trackedStatuses) setTrackedStatuses(data.trackedStatuses);
+    if (Array.isArray(data.savedSearches)) setSavedSearches(data.savedSearches);
+    if (data.settings) setSettings(data.settings);
+  };
+
+  const handleClearData = async () => {
+    try {
+      const res = await fetch('/api/clear-data', { method: 'POST' });
+      const data = await res.json();
+      if (Array.isArray(data.jobs)) {
+        setVisibleJobs(data.jobs);
+        visibleJobIdsRef.current = new Set(data.jobs.map((j: Job) => j.id));
+      }
+      setTrackedStatuses({});
+      if (Array.isArray(data.savedSearches))
+        setSavedSearches(data.savedSearches);
+      if (data.settings) setSettings(data.settings);
+      queuedJobIdsRef.current.clear();
+      setQueuedNewJobs([]);
+      setFilters(DEFAULT_FILTERS);
+    } catch {
+      setErrorMessage('Could not clear data.');
     }
   };
 
+  // Step 1: Evaluate location search + Nearest-Warehouse Fallback + base filters
+  const fallbackEvaluation = useMemo(() => {
+    const hasExplicitLocation =
+      filters.locationQuery.trim() !== '' || filters.userLat !== undefined;
+    if (hasExplicitLocation) {
+      return filterJobsWithNearestFallback(visibleJobs, {
+        ...filters,
+        userLat: filters.userLat ?? currentSearchContext.lat,
+        userLng: filters.userLng ?? currentSearchContext.lng,
+      });
+    }
+
+    const withDist = attachJobDistances(
+      visibleJobs,
+      currentSearchContext.lat,
+      currentSearchContext.lng
+    );
+    return {
+      jobs: filterJobs(withDist, filters),
+      isFallbackActive: false,
+    };
+  }, [
+    visibleJobs,
+    filters,
+    currentSearchContext.lat,
+    currentSearchContext.lng,
+  ]);
+
+  // Step 2: Compute segment counts on the filtered jobs
+  const segmentCounts = useMemo(
+    () => computeSegmentCounts(fallbackEvaluation.jobs, trackedStatuses),
+    [fallbackEvaluation.jobs, trackedStatuses]
+  );
+
+  // Step 3: Filter by active segmented control (All, New, Favourites, Applied, Skipped) and Sort
+  const segmentedAndSortedJobs = useMemo(() => {
+    const segmented = filterJobsBySegment(
+      fallbackEvaluation.jobs,
+      activeSegment,
+      trackedStatuses
+    );
+    return sortJobs(segmented, sortBy);
+  }, [fallbackEvaluation.jobs, activeSegment, trackedStatuses, sortBy]);
+
+  // Step 4: Paginate in pages of 20 for infinite scroll
+  const paginatedResult = useMemo(
+    () => paginateJobs(segmentedAndSortedJobs, pagesLoaded, PAGE_SIZE),
+    [segmentedAndSortedJobs, pagesLoaded]
+  );
+
+  // Step 5: Virtualise when list exceeds 30 items
+  const virtualWindow = useMemo(
+    () =>
+      calculateVirtualWindow(
+        paginatedResult.visibleItems.length,
+        scrollTop,
+        viewportHeight,
+        104,
+        10
+      ),
+    [paginatedResult.visibleItems.length, scrollTop, viewportHeight]
+  );
+
+  const renderedSlice = useMemo(
+    () =>
+      paginatedResult.visibleItems.slice(
+        virtualWindow.startIndex,
+        virtualWindow.endIndex
+      ),
+    [
+      paginatedResult.visibleItems,
+      virtualWindow.startIndex,
+      virtualWindow.endIndex,
+    ]
+  );
+
+  // IntersectionObserver for Infinite Scroll (loads next 20 jobs automatically)
+  useEffect(() => {
+    if (!paginatedResult.hasMore) return;
+    const node = infiniteScrollSentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setPagesLoaded((prev) => prev + 1);
+        }
+      },
+      { rootMargin: '240px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [paginatedResult.hasMore, paginatedResult.visibleItems.length]);
+
+  const segments: Array<{ id: JobSegment; label: string; count: number }> = [
+    { id: 'all', label: 'All', count: segmentCounts.all },
+    { id: 'new', label: 'New', count: segmentCounts.new },
+    { id: 'favourites', label: 'Favourites', count: segmentCounts.favourites },
+    { id: 'applied', label: 'Applied', count: segmentCounts.applied },
+    { id: 'skipped', label: 'Skipped', count: segmentCounts.skipped },
+  ];
+
   return (
     <div
-      className={`min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans pb-16 md:pb-0 selection:bg-amber-500 selection:text-slate-950 ${
-        theme === 'light' ? 'theme-light' : ''
-      }`}
+      id="top"
+      className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col selection:bg-orange-500 selection:text-zinc-950 pb-20 lg:pb-8"
     >
-      {/* First-Launch Country Welcome Modal */}
-      <WelcomeCountryModal
-        isOpen={isWelcomeOpen}
-        selectedCountry={selectedCountry}
-        onSelectCountry={handleChangeCountry}
-        onConfirm={handleConfirmWelcome}
-      />
-
-      {/* Sticky Header */}
+      {/* 1. Top Bar: App Name, Single Search Box + Location Button, Saved Searches Dropdown, Settings Icon */}
       <Header
-        currentTab={currentTab}
-        setCurrentTab={setCurrentTab}
-        selectedCountry={selectedCountry}
-        onChangeCountry={handleChangeCountry}
-        activeCount={visibleJobs.length}
-        favouritesCount={favouritesAndAppliedCount}
-        totalHistoryCount={historyJobs.length}
-        savedSearchesCount={savedSearches.length}
-        lastCheckedAt={settings.lastCheckedAt}
-        lastCheckStatus={settings.lastCheckStatus}
-        lastCheckError={settings.lastCheckError}
-        isChecking={isChecking}
-        onCheckNow={handleCheckNow}
-        soundEnabled={settings.soundEnabled}
-        onToggleSound={handleToggleSound}
-        mockMode={settings.mockMode}
-        onToggleMockMode={handleToggleMockMode}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
-        installPrompt={installPrompt}
-        onInstallApp={handleInstallApp}
+        filters={filters}
+        setFilters={setFilters}
+        savedSearches={savedSearches}
+        onApplySavedSearch={handleApplySavedSearch}
+        onSaveCurrentSearch={handleSaveCurrentSearch}
+        onDeleteSavedSearch={handleDeleteSavedSearch}
+        isSettingsOpen={isSettingsOpen}
+        onToggleSettings={() => setIsSettingsOpen((prev) => !prev)}
+        isSavedDropdownOpen={isSavedDropdownOpen}
+        setIsSavedDropdownOpen={setIsSavedDropdownOpen}
+        onUseMyLocationSuccess={() => setSortBy('nearest')}
       />
 
-      {/* Main Content Area */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-        {/* Source Unreachable / Error Banner */}
-        {settings.lastCheckStatus === 'error' && settings.lastCheckError && (
-          <div
-            role="alert"
-            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl bg-rose-500/10 border border-rose-500/40 text-xs text-rose-200"
+      {/* 2. One Row of Filters below Top Bar */}
+      {!isSettingsOpen && (
+        <FiltersBar
+          filters={filters}
+          setFilters={setFilters}
+          sortBy={sortBy}
+          setSortBy={setSortBy}
+          onResetFilters={() => setFilters(DEFAULT_FILTERS)}
+        />
+      )}
+
+      {/* Single Clear Error Message if Something Fails */}
+      {errorMessage && (
+        <div
+          role="alert"
+          className="bg-red-500/15 border-b border-red-500/30 px-4 py-2.5"
+        >
+          <div className="max-w-6xl mx-auto flex items-center justify-between gap-3 text-xs font-semibold text-red-200">
+            <span className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{errorMessage}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              className="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-red-100 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6">
+        {isSettingsOpen ? (
+          <Suspense
+            fallback={
+              <div className="py-12 text-center text-xs text-zinc-400">
+                Loading settings...
+              </div>
+            }
           >
-            <div className="flex items-center gap-2.5">
-              <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" />
-              <div>
-                <strong className="font-bold text-white">
-                  Source unreachable, showing last known jobs ({countryCfg.name})
-                </strong>
-                <p className="text-rose-300/90 mt-0.5">{settings.lastCheckError}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setCurrentTab('settings')}
-              className="px-3 py-1.5 rounded-xl font-bold bg-rose-500/20 hover:bg-rose-500/30 text-white border border-rose-500/40 shrink-0"
-            >
-              Configure Endpoint
-            </button>
-          </div>
-        )}
-
-        {/* Live Mode Warning Banner */}
-        {liveModeWarning && (
-          <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>{liveModeWarning}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setCurrentTab('settings')}
-              className="underline font-bold text-amber-300"
-            >
-              Open Settings
-            </button>
-          </div>
-        )}
-
-        {/* TAB 1: DASHBOARD */}
-        {currentTab === 'dashboard' && (
-          <div className="space-y-5">
-            {/* Demo Mode Panel (Houses "Simulate New Job" so it disappears when Demo Mode is OFF) */}
-            {settings.mockMode && (
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-slate-900/90 border border-amber-500/30">
-                <div className="flex items-center gap-2.5 text-xs">
-                  <span className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-400 font-bold uppercase tracking-wider text-[10px]">
-                    Demo Mode Panel
-                  </span>
-                  <span className="text-slate-300">
-                    Showing realistic sample listings for{' '}
-                    <strong className="text-white">
-                      {countryCfg.flag} {countryCfg.name}
-                    </strong>
-                    . Test real-time alerts and chimes anytime:
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleSimulateJob}
-                    disabled={isSimulating}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
-                  >
-                    <Zap className={`w-3.5 h-3.5 text-amber-400 ${isSimulating ? 'animate-bounce' : ''}`} />
-                    <span>{isSimulating ? 'Simulating...' : `Simulate New ${countryCfg.code} Job`}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setCurrentTab('settings')}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-                  >
-                    <Sliders className="w-3.5 h-3.5" />
-                    <span>Switch to Live URL</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Compact Stats Strip Above Cards */}
-            <div
-              aria-label="Country Job Statistics"
-              className="grid grid-cols-2 lg:grid-cols-4 gap-3"
-            >
-              <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-3.5 flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                  <Briefcase className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="text-[11px] font-semibold text-slate-400">
-                    Total Jobs ({countryCfg.code})
-                  </div>
-                  <div className="text-lg font-black text-white">{dashboardStats.totalJobs}</div>
-                </div>
-              </div>
-
-              <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-3.5 flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                  <Sparkles className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="text-[11px] font-semibold text-slate-400">New Today</div>
-                  <div className="text-lg font-black text-emerald-400">{dashboardStats.newToday}</div>
-                </div>
-              </div>
-
-              <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-3.5 flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                  <TrendingUp className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="text-[11px] font-semibold text-slate-400">Average Pay</div>
-                  <div className="text-base font-black text-amber-400">
-                    {dashboardStats.averagePayFormatted}
-                  </div>
-                </div>
-              </div>
-
-              <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-3.5 flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-sky-500/10 text-sky-400 border border-sky-500/20">
-                  <MapPin className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-slate-400">Top-Paying Location</div>
-                  <div className="text-sm font-bold text-white truncate">
-                    {dashboardStats.topPayingLocation}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* New Listings Notification Bar */}
-            {newJobsCount > 0 && (
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 rounded-2xl bg-gradient-to-r from-amber-500/20 via-orange-500/15 to-transparent border border-amber-500/40 shadow-lg shadow-amber-500/10">
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-xl bg-amber-500 text-slate-950 font-black">
-                    <Sparkles className="w-5 h-5 fill-slate-950" />
-                  </div>
-                  <div>
-                    <h2 className="text-sm font-bold text-white">
-                      {newJobsCount} New {countryCfg.name} Warehouse Listing{newJobsCount === 1 ? '' : 's'} Detected!
-                    </h2>
-                    <p className="text-xs text-amber-300/90">
-                      Appeared since your last review session for {countryCfg.name}.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 w-full sm:w-auto">
-                  <button
-                    type="button"
-                    onClick={() => setFilters(prev => ({ ...prev, onlyNew: true }))}
-                    className="flex-1 sm:flex-initial px-3 py-1.5 rounded-xl text-xs font-bold text-amber-300 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40"
-                  >
-                    Filter Only New
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleMarkAllViewed}
-                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 shadow-md shadow-orange-500/20"
-                  >
-                    <CheckCircle className="w-3.5 h-3.5" />
-                    <span>Mark All as Viewed</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Filter Bar */}
-            <FiltersBar
-              selectedCountry={selectedCountry}
-              filters={filters}
-              setFilters={setFilters}
-              sortBy={sortBy}
-              setSortBy={setSortBy}
-              viewMode={viewMode}
-              setViewMode={setViewMode}
-              savedSearches={savedSearches}
-              onSelectSavedSearch={handleApplySavedSearch}
-              onOpenSaveModal={() => setIsSaveModalOpen(true)}
-              totalMatches={filteredAndSortedJobs.length}
-              newMatchesCount={newFilteredCount}
+            <LazySettingsView
+              settings={settings}
+              onSaveSettings={handleSaveSettings}
+              onApplyDefaultPostcode={(code) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  locationQuery: code,
+                  userLat: undefined,
+                  userLng: undefined,
+                }))
+              }
+              onExportBackup={handleExportBackup}
+              onImportBackup={handleImportBackup}
+              onClearData={handleClearData}
+              onSimulateJob={handleSimulateNewJob}
+              onClose={() => setIsSettingsOpen(false)}
             />
-
-            {/* Skeleton Loading State */}
-            {isLoadingJobs ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {[1, 2, 3, 4].map(n => (
-                  <div
-                    key={n}
-                    className="h-52 rounded-2xl bg-slate-900/60 border border-slate-800 p-6 animate-pulse space-y-4"
-                  >
-                    <div className="flex justify-between">
-                      <div className="h-5 w-32 bg-slate-800 rounded" />
-                      <div className="h-7 w-24 bg-slate-800 rounded" />
-                    </div>
-                    <div className="h-6 w-3/4 bg-slate-800 rounded" />
-                    <div className="h-4 w-1/2 bg-slate-800 rounded" />
-                    <div className="h-10 w-full bg-slate-800 rounded-xl mt-4" />
-                  </div>
-                ))}
-              </div>
-            ) : filteredAndSortedJobs.length === 0 ? (
-              /* Friendly Empty State */
-              <div className="text-center py-20 bg-slate-900/40 rounded-2xl border border-slate-800 p-8 space-y-4">
-                <div className="w-16 h-16 rounded-2xl bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
-                  <FilterX className="w-8 h-8" />
-                </div>
-                <h3 className="text-base font-bold text-white">
-                  No {countryCfg.name} jobs match your active filters
-                </h3>
-                <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Try broadening your search keyword, lowering minimum {countryCfg.currency} pay, or clearing
-                  active filters.
-                </p>
+          </Suspense>
+        ) : (
+          <div className="space-y-4">
+            {/* NEW-JOBS BANNER ("3 new, tap to show") — never moves the list on its own */}
+            {queuedNewJobs.length > 0 && (
+              <div className="sticky top-16 z-30 flex justify-center">
                 <button
                   type="button"
-                  onClick={() =>
-                    setFilters({
-                      keyword: '',
-                      location: '',
-                      shiftType: 'all',
-                      minPay: 0,
-                      onlyNew: false,
-                    })
-                  }
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-slate-950 bg-amber-500 hover:bg-amber-400"
+                  onClick={handleRevealQueuedJobs}
+                  aria-label={`${queuedNewJobs.length} new, tap to show`}
+                  className="min-h-[44px] px-5 py-2.5 rounded-full bg-orange-500 hover:bg-orange-400 text-zinc-950 font-extrabold text-xs sm:text-sm inline-flex items-center gap-2 shadow-xl shadow-orange-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white cursor-pointer transition-transform active:scale-95 tabular-nums"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Clear Filters</span>
+                  <ArrowUp className="w-4 h-4 stroke-[2.8]" />
+                  <span>{queuedNewJobs.length} new, tap to show</span>
                 </button>
+              </div>
+            )}
+
+            {/* Nearest-Warehouse Fallback Banner */}
+            {fallbackEvaluation.isFallbackActive &&
+              fallbackEvaluation.fallbackMessage && (
+                <div
+                  role="status"
+                  className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="flex items-center gap-2 text-amber-200 font-semibold">
+                    <Compass className="w-4 h-4 text-orange-400 shrink-0" />
+                    <span>{fallbackEvaluation.fallbackMessage}</span>
+                  </div>
+                  {fallbackEvaluation.suggestedRadiusMiles && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFilters((prev) => ({
+                          ...prev,
+                          radiusMiles: fallbackEvaluation.suggestedRadiusMiles!,
+                        }))
+                      }
+                      className="min-h-[38px] px-3 rounded-xl bg-orange-500 hover:bg-orange-400 text-zinc-950 font-extrabold text-xs cursor-pointer shrink-0"
+                    >
+                      Widen radius to {fallbackEvaluation.suggestedRadiusMiles}{' '}
+                      miles
+                    </button>
+                  )}
+                </div>
+              )}
+
+            {/* 3. Segmented Control: All, New, Favourites, Applied, Skipped + Desktop Add Button */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div
+                role="tablist"
+                aria-label="Filter jobs by status"
+                className="flex items-center gap-1 p-1 bg-zinc-900 border border-zinc-800 rounded-2xl overflow-x-auto max-w-full"
+              >
+                {segments.map((seg) => {
+                  const active = activeSegment === seg.id;
+                  return (
+                    <button
+                      key={seg.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setActiveSegment(seg.id)}
+                      className={`min-h-[40px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold inline-flex items-center gap-1 sm:gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'bg-orange-500 text-zinc-950'
+                          : 'text-zinc-300 hover:text-white hover:bg-zinc-800/70'
+                      }`}
+                    >
+                      <span>{seg.label}</span>
+                      <span
+                        className={`text-[11px] font-mono tabular-nums ${
+                          active ? 'text-zinc-950/80' : 'text-zinc-400'
+                        }`}
+                      >
+                        {seg.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="hidden lg:flex items-center gap-2">
+                {settings.mockMode && (
+                  <button
+                    type="button"
+                    onClick={handleSimulateNewJob}
+                    className="min-h-[42px] px-3.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-bold text-orange-300 inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-orange-400" />
+                    <span>Simulate new job</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setIsManualImportOpen(true)}
+                  className="min-h-[42px] px-4 rounded-xl bg-orange-500 hover:bg-orange-400 text-zinc-950 font-extrabold text-xs inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4 stroke-[2.5]" />
+                  <span>Add job</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 5. Job Cards List (Paginated 20 per page + Infinite Scroll + Virtualised) */}
+            {segmentedAndSortedJobs.length === 0 ? (
+              <div className="bg-zinc-900/60 border border-zinc-800/90 rounded-2xl p-8 text-center space-y-3">
+                <p className="text-sm font-bold text-zinc-200">
+                  {activeSegment === 'favourites'
+                    ? 'No favourite jobs saved yet.'
+                    : activeSegment === 'applied'
+                    ? 'No opened or applied jobs yet.'
+                    : activeSegment === 'skipped'
+                    ? 'No skipped jobs.'
+                    : activeSegment === 'new'
+                    ? 'No new jobs match your current filters.'
+                    : 'No UK warehouse jobs match your current filters.'}
+                </p>
+                <p className="text-xs text-zinc-400 max-w-md mx-auto">
+                  {activeSegment !== 'all'
+                    ? 'Use the menu (...) on any job card to mark jobs as Favourite, Applied, or Skip.'
+                    : 'Try widening your search radius, clearing filters, or adding a job link manually.'}
+                </p>
+                <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+                  {activeSegment !== 'all' ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveSegment('all')}
+                      className="min-h-[44px] px-4 rounded-xl bg-orange-500 hover:bg-orange-400 text-zinc-950 font-extrabold text-xs cursor-pointer"
+                    >
+                      Show all jobs
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setFilters(DEFAULT_FILTERS)}
+                      className="min-h-[44px] px-4 rounded-xl bg-orange-500 hover:bg-orange-400 text-zinc-950 font-extrabold text-xs cursor-pointer"
+                    >
+                      Reset filters
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               <div
-                className={
-                  viewMode === 'grid'
-                    ? 'grid grid-cols-1 md:grid-cols-2 gap-4'
-                    : 'flex flex-col space-y-3'
-                }
+                style={{
+                  paddingTop: virtualWindow.topPaddingPx,
+                  paddingBottom: virtualWindow.bottomPaddingPx,
+                }}
+                className="space-y-2.5"
               >
-                {filteredAndSortedJobs.map(job => (
+                {renderedSlice.map((job) => (
                   <JobCard
                     key={job.id}
                     job={job}
-                    viewMode={viewMode}
-                    onUpdateStatus={handleUpdateJobStatus}
+                    trackedStatus={getJobTrackedStatus(trackedStatuses, job.id)}
+                    onStatusChange={handleJobStatusChange}
                   />
                 ))}
               </div>
             )}
+
+            {/* Infinite Scroll Sentinel + Manual Load More Fallback */}
+            {paginatedResult.hasMore && (
+              <div
+                ref={infiniteScrollSentinelRef}
+                className="py-4 flex justify-center"
+              >
+                <button
+                  type="button"
+                  onClick={() => setPagesLoaded((prev) => prev + 1)}
+                  className="min-h-[44px] px-5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-bold text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer tabular-nums"
+                >
+                  Load more jobs ({paginatedResult.visibleItems.length} of{' '}
+                  {paginatedResult.totalCount})
+                </button>
+              </div>
+            )}
+
+            {/* 7. Short "How to get alerts" Card pointing to Amazon's official UK job alerts */}
+            <aside
+              aria-label="How to get official Amazon UK job alerts"
+              className="bg-zinc-900/75 border border-zinc-800/90 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-orange-500/15 border border-orange-500/30 flex items-center justify-center text-orange-400 shrink-0">
+                  <BellRing className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-xs sm:text-sm font-bold text-white">
+                    How to get alerts
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Turn on email or SMS alerts on Amazon&rsquo;s official UK
+                    jobs page for your postcode, then paste any new link with{' '}
+                    <strong className="text-zinc-200">Add</strong> to track distance and shifts.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={OFFICIAL_UK_ALERTS_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[44px] px-4 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-xs font-bold text-orange-400 inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 whitespace-nowrap"
+                >
+                  <span>Amazon UK job alerts</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+            </aside>
           </div>
-        )}
-
-        {/* TAB 2: FAVOURITES & APPLIED */}
-        {currentTab === 'favourites' && (
-          <FavouritesView
-            selectedCountry={selectedCountry}
-            jobs={jobs}
-            onUpdateStatus={handleUpdateJobStatus}
-          />
-        )}
-
-        {/* TAB 3: SAVED SEARCHES */}
-        {currentTab === 'saved' && (
-          <SavedSearchesView
-            selectedCountry={selectedCountry}
-            searches={savedSearches}
-            onApplySearch={handleApplySavedSearch}
-            onUpdateSearch={handleUpdateSavedSearch}
-            onDeleteSearch={handleDeleteSearch}
-            onOpenCreateModal={() => setIsSaveModalOpen(true)}
-          />
-        )}
-
-        {/* TAB 4: HISTORY ARCHIVE */}
-        {currentTab === 'history' && (
-          <HistoryView selectedCountry={selectedCountry} jobs={historyJobs} />
-        )}
-
-        {/* TAB 5: SETTINGS */}
-        {currentTab === 'settings' && (
-          <SettingsView
-            settings={settings}
-            selectedCountry={selectedCountry}
-            onChangeCountry={handleChangeCountry}
-            onSaveSettings={handleSaveSettings}
-            onTestTelegram={handleTestTelegram}
-            onTestEndpoint={handleTestEndpoint}
-            onExportBackup={handleExportBackup}
-            onImportBackup={handleImportBackup}
-            onOpenGuide={() => setCurrentTab('guide')}
-          />
-        )}
-
-        {/* TAB 6: DEVTOOLS API GUIDE */}
-        {currentTab === 'guide' && (
-          <DevToolsGuideModal onGoToSettings={() => setCurrentTab('settings')} />
         )}
       </main>
 
-      {/* Save Search Modal */}
-      <SavedSearchesModal
-        isOpen={isSaveModalOpen}
-        onClose={() => setIsSaveModalOpen(false)}
-        selectedCountry={selectedCountry}
-        currentFilters={filters}
-        onSave={handleSaveSearch}
-      />
-
-      {/* Floating In-App Alert Banner */}
-      {activeAlert && (
-        <AlertBanner
-          message={activeAlert.message}
-          jobs={activeAlert.jobs}
-          onDismiss={() => setActiveAlert(null)}
-          onViewJobs={() => {
-            setCurrentTab('dashboard');
-            setFilters(prev => ({ ...prev, onlyNew: true }));
-            setActiveAlert(null);
-          }}
-        />
+      {/* Lazy-Loaded Manual Import Modal (Quick Add, Paste Link, Bulk Add) */}
+      {isManualImportOpen && (
+        <Suspense fallback={null}>
+          <LazyManualImportModal
+            isOpen={isManualImportOpen}
+            onClose={() => setIsManualImportOpen(false)}
+            onImportJob={handleManualImportJob}
+            onBulkImportJobs={handleBulkManualImportJobs}
+            userSearchContext={currentSearchContext}
+          />
+        </Suspense>
       )}
 
-      {/* Footer */}
-      <footer className="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <span className="font-bold text-slate-400">WarehouseWatch</span>
-            <span>•</span>
-            <span>
-              Monitoring {countryCfg.flag} {countryCfg.name} ({countryCfg.currency})
-            </span>
-          </div>
-          <div>
-            Polite rate-limiting enforced (min 5 min interval) • Exponential backoff • Server-side CORS bypass
-          </div>
-        </div>
-      </footer>
+      {/* 8. Mobile-First Bottom Navigation: Jobs, Saved, Add, Settings */}
+      <nav
+        aria-label="Bottom navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-zinc-950/95 backdrop-blur-md border-t border-zinc-800 grid grid-cols-4 items-center h-14 px-2"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setIsSettingsOpen(false);
+            setIsSavedDropdownOpen(false);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          aria-label="Jobs"
+          className={`min-h-[44px] flex flex-col items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer ${
+            !isSettingsOpen && !isSavedDropdownOpen && !isManualImportOpen
+              ? 'text-orange-500'
+              : 'text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Briefcase className="w-5 h-5" />
+          <span className="text-[10px] font-bold mt-0.5">Jobs</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setIsSettingsOpen(false);
+            setIsSavedDropdownOpen((prev) => !prev);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          aria-label="Saved searches"
+          className={`min-h-[44px] flex flex-col items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer ${
+            isSavedDropdownOpen
+              ? 'text-orange-500'
+              : 'text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Bookmark className="w-5 h-5" />
+          <span className="text-[10px] font-bold mt-0.5">Saved</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setIsManualImportOpen(true)}
+          aria-label="Add job"
+          className={`min-h-[44px] flex flex-col items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer ${
+            isManualImportOpen
+              ? 'text-orange-500'
+              : 'text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Plus className="w-5 h-5" />
+          <span className="text-[10px] font-bold mt-0.5">Add</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setIsSavedDropdownOpen(false);
+            setIsSettingsOpen(true);
+          }}
+          aria-label="Settings"
+          className={`min-h-[44px] flex flex-col items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer ${
+            isSettingsOpen
+              ? 'text-orange-500'
+              : 'text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <SettingsIcon className="w-5 h-5" />
+          <span className="text-[10px] font-bold mt-0.5">Settings</span>
+        </button>
+      </nav>
     </div>
   );
 }

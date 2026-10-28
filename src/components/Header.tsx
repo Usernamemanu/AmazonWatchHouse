@@ -3,441 +3,477 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  RefreshCw,
-  Volume2,
-  VolumeX,
-  Sliders,
-  History,
-  BookmarkCheck,
-  LayoutDashboard,
-  Code2,
-  Package,
-  Radio,
-  AlertCircle,
-  Download,
-  Heart,
-  Sun,
-  Moon,
-  ToggleLeft,
-  ToggleRight,
+  Bookmark,
+  ChevronDown,
+  Loader2,
+  LocateFixed,
+  MapPin,
+  PackageSearch,
+  Plus,
+  Search,
+  Settings,
+  Trash2,
+  X,
 } from 'lucide-react';
-import { CountryCode } from '../types/job';
-import { COUNTRIES_CONFIG, getCountryConfig } from '../config/countries';
-
-export type NavTab = 'dashboard' | 'favourites' | 'saved' | 'history' | 'settings' | 'guide';
+import {
+  FilterOptions,
+  SavedSearch,
+  UkLocationSuggestion,
+} from '../types/job';
+import {
+  getUkLocationSuggestions,
+  resolveUkLocationCoordinates,
+} from '../utils/filterJobs';
 
 interface HeaderProps {
-  currentTab: NavTab;
-  setCurrentTab: (tab: NavTab) => void;
-  selectedCountry: CountryCode;
-  onChangeCountry: (country: CountryCode) => void;
-  activeCount: number;
-  favouritesCount: number;
-  totalHistoryCount: number;
-  savedSearchesCount: number;
-  lastCheckedAt: string | null;
-  lastCheckStatus: 'success' | 'error' | 'idle' | 'checking';
-  lastCheckError?: string;
-  isChecking: boolean;
-  onCheckNow: () => void;
-  soundEnabled: boolean;
-  onToggleSound: () => void;
-  mockMode: boolean;
-  onToggleMockMode: () => void;
-  theme: 'dark' | 'light';
-  onToggleTheme: () => void;
-  installPrompt: any;
-  onInstallApp: () => void;
+  filters: FilterOptions;
+  setFilters: React.Dispatch<React.SetStateAction<FilterOptions>>;
+  savedSearches: SavedSearch[];
+  onApplySavedSearch: (search: SavedSearch) => void;
+  onSaveCurrentSearch: (name: string) => Promise<void>;
+  onDeleteSavedSearch: (id: string) => Promise<void>;
+  isSettingsOpen: boolean;
+  onToggleSettings: () => void;
+  isSavedDropdownOpen: boolean;
+  setIsSavedDropdownOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  onUseMyLocationSuccess?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
-  currentTab,
-  setCurrentTab,
-  selectedCountry,
-  onChangeCountry,
-  activeCount,
-  favouritesCount,
-  totalHistoryCount,
-  savedSearchesCount,
-  lastCheckedAt,
-  lastCheckStatus,
-  lastCheckError,
-  isChecking,
-  onCheckNow,
-  soundEnabled,
-  onToggleSound,
-  mockMode,
-  onToggleMockMode,
-  theme,
-  onToggleTheme,
-  installPrompt,
-  onInstallApp,
+  filters,
+  setFilters,
+  savedSearches,
+  onApplySavedSearch,
+  onSaveCurrentSearch,
+  onDeleteSavedSearch,
+  isSettingsOpen,
+  onToggleSettings,
+  isSavedDropdownOpen,
+  setIsSavedDropdownOpen,
+  onUseMyLocationSuccess,
 }) => {
-  const countryCfg = getCountryConfig(selectedCountry);
+  const [searchInput, setSearchInput] = useState(filters.locationQuery || '');
+  const [suggestions, setSuggestions] = useState<UkLocationSuggestion[]>([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [isGeocoding, setIsGeocoding] = useState(false);
+  const [isLocating, setIsLocating] = useState(false);
+  const [geoMessage, setGeoMessage] = useState<string | null>(null);
 
-  const formatRelativeTime = (isoString: string | null) => {
-    if (!isoString) return 'Never checked';
-    const diffMs = Date.now() - new Date(isoString).getTime();
-    const diffMins = Math.floor(diffMs / 60000);
-    if (diffMins < 1) return 'Just now';
-    if (diffMins === 1) return '1 min ago';
-    if (diffMins < 60) return `${diffMins} min ago`;
-    const diffHours = Math.floor(diffMins / 60);
-    return `${diffHours} hr ago`;
+  // Inline "Save this search" state inside the Saved Searches dropdown
+  const [isCreatingSearch, setIsCreatingSearch] = useState(false);
+  const [newSearchName, setNewSearchName] = useState('');
+
+  const searchContainerRef = useRef<HTMLDivElement>(null);
+  const savedDropdownRef = useRef<HTMLDivElement>(null);
+
+  // Sync controlled input when a saved search or external reset updates filters.locationQuery
+  useEffect(() => {
+    setSearchInput(filters.locationQuery || '');
+  }, [filters.locationQuery]);
+
+  // Close autocomplete & saved dropdown on outside click
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        searchContainerRef.current &&
+        !searchContainerRef.current.contains(e.target as Node)
+      ) {
+        setShowSuggestions(false);
+      }
+      if (
+        savedDropdownRef.current &&
+        !savedDropdownRef.current.contains(e.target as Node)
+      ) {
+        setIsSavedDropdownOpen(false);
+        setIsCreatingSearch(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [setIsSavedDropdownOpen]);
+
+  // Debounced search input & geocoding autocomplete
+  useEffect(() => {
+    const q = searchInput.trim();
+    const localSuggestions = getUkLocationSuggestions(q);
+    setSuggestions(localSuggestions);
+
+    let cancelled = false;
+    const debounceTimer = window.setTimeout(async () => {
+      // Update debounced locationQuery in filters
+      const localMatch = resolveUkLocationCoordinates(q);
+      setFilters((prev) => {
+        if (prev.locationQuery === q) return prev;
+        return {
+          ...prev,
+          locationQuery: q,
+          userLat: q ? localMatch?.lat : undefined,
+          userLng: q ? localMatch?.lng : undefined,
+          userLocationLabel: q ? localMatch?.label || q : undefined,
+        };
+      });
+
+      if (!q) {
+        setIsGeocoding(false);
+        return;
+      }
+
+      setIsGeocoding(true);
+      try {
+        const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`);
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled && Array.isArray(data.suggestions)) {
+          setSuggestions(data.suggestions);
+          if (data.resolved && typeof data.resolved.lat === 'number') {
+            setFilters((prev) => ({
+              ...prev,
+              locationQuery: q,
+              userLat: data.resolved.lat,
+              userLng: data.resolved.lng,
+              userLocationLabel: data.resolved.label,
+            }));
+          }
+        }
+      } catch {
+        // Offline fallback already handled via resolveUkLocationCoordinates
+      } finally {
+        if (!cancelled) setIsGeocoding(false);
+      }
+    }, 240);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(debounceTimer);
+    };
+  }, [searchInput, setFilters]);
+
+  const handleSelectSuggestion = (item: UkLocationSuggestion) => {
+    setSearchInput(item.town);
+    setShowSuggestions(false);
+    setGeoMessage(null);
+    setFilters((prev) => ({
+      ...prev,
+      locationQuery: item.town,
+      userLat: item.lat,
+      userLng: item.lng,
+      userLocationLabel: item.label,
+    }));
+  };
+
+  const handleClearLocation = () => {
+    setSearchInput('');
+    setGeoMessage(null);
+    setFilters((prev) => ({
+      ...prev,
+      locationQuery: '',
+      userLat: undefined,
+      userLng: undefined,
+      userLocationLabel: undefined,
+    }));
+  };
+
+  const handleUseMyLocation = () => {
+    setGeoMessage(null);
+    if (!('geolocation' in navigator)) {
+      setGeoMessage('Location unavailable in this browser. Type a UK postcode or town.');
+      return;
+    }
+
+    setIsLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setIsLocating(false);
+        const lat = Number(pos.coords.latitude.toFixed(4));
+        const lng = Number(pos.coords.longitude.toFixed(4));
+        setSearchInput('My Location');
+        setFilters((prev) => ({
+          ...prev,
+          locationQuery: 'My Location',
+          userLat: lat,
+          userLng: lng,
+          userLocationLabel: 'Current GPS Location',
+        }));
+        onUseMyLocationSuccess?.();
+      },
+      () => {
+        setIsLocating(false);
+        setGeoMessage('Location permission denied. Enter a UK postcode or town.');
+      },
+      { enableHighAccuracy: false, timeout: 7000, maximumAge: 60000 }
+    );
+  };
+
+  const handleConfirmSaveSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const defaultLabel =
+      filters.locationQuery.trim() ||
+      filters.keyword.trim() ||
+      `UK Search (${filters.radiusMiles} mi)`;
+    const finalName = newSearchName.trim() || defaultLabel;
+    await onSaveCurrentSearch(finalName);
+    setNewSearchName('');
+    setIsCreatingSearch(false);
   };
 
   return (
-    <>
-      <header className="sticky top-0 z-40 bg-slate-950/95 backdrop-blur-md border-b border-slate-800/80 shadow-lg">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex flex-wrap items-center justify-between py-3 gap-3">
-            {/* Logo & Selected Country Badge */}
-            <div className="flex items-center space-x-3">
-              <button
-                type="button"
-                onClick={() => setCurrentTab('dashboard')}
-                className="flex items-center space-x-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 rounded-xl"
-              >
-                <div className="relative flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 shadow-md shadow-orange-500/20 text-slate-950 font-bold">
-                  <Package className="w-5 h-5 text-slate-950" />
-                  <span className="absolute -top-1 -right-1 flex h-3 w-3">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
-                    <span className="relative inline-flex rounded-full h-3 w-3 bg-amber-500"></span>
-                  </span>
-                </div>
-                <div>
-                  <div className="flex items-center space-x-2">
-                    <span className="text-xl font-black tracking-tight text-white">
-                      Warehouse<span className="text-amber-500">Watch</span>
-                    </span>
-                    <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-slate-800 text-amber-400 border border-slate-700">
-                      {countryCfg.flag} {countryCfg.code}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-400 hidden sm:block">
-                    Amazon {countryCfg.name} Fulfilment Radar
-                  </p>
-                </div>
-              </button>
-            </div>
+    <header className="sticky top-0 z-40 bg-zinc-950/95 backdrop-blur-md border-b border-zinc-800/90">
+      <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">
+        {/* 1. App Name */}
+        <a
+          href="#top"
+          onClick={(e) => {
+            e.preventDefault();
+            if (isSettingsOpen) onToggleSettings();
+          }}
+          className="flex items-center gap-2 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 rounded-lg py-1"
+          aria-label="WarehouseWatch home"
+        >
+          <div className="w-8 h-8 rounded-lg bg-orange-500 flex items-center justify-center text-zinc-950 shrink-0">
+            <PackageSearch className="w-4 h-4 stroke-[2.5]" />
+          </div>
+          <span className="font-extrabold text-sm sm:text-base tracking-tight text-white">
+            Warehouse<span className="text-orange-500">Watch</span>
+          </span>
+        </a>
 
-            {/* Center: Country Selector Dropdown + Status Pill + Demo/Live Switch */}
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Country Selector Dropdown */}
-              <div className="relative flex items-center">
-                <label htmlFor="header-country-select" className="sr-only">
-                  Select Country
-                </label>
-                <select
-                  id="header-country-select"
-                  aria-label="Select Country"
-                  value={selectedCountry}
-                  onChange={e => onChangeCountry(e.target.value as CountryCode)}
-                  className="bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-full px-3.5 py-1.5 border border-slate-700 focus:outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer transition-colors"
-                >
-                  {COUNTRIES_CONFIG.map(c => (
-                    <option key={c.code} value={c.code}>
-                      {c.flag} {c.name} ({c.currencySymbol})
-                    </option>
-                  ))}
-                </select>
-              </div>
+        {/* 2. Single Search Box (Postcode or Town) + Location Button + Saved Searches Dropdown */}
+        <div className="flex-1 max-w-2xl flex items-center gap-1.5 sm:gap-2">
+          <div ref={searchContainerRef} className="relative flex-1">
+            <div className="relative flex items-center">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3 pointer-events-none" />
+              <input
+                id="uk-location-search"
+                type="text"
+                value={searchInput}
+                onFocus={() => setShowSuggestions(true)}
+                onChange={(e) => {
+                  setSearchInput(e.target.value);
+                  setShowSuggestions(true);
+                  setGeoMessage(null);
+                }}
+                placeholder="UK postcode or town (e.g. RM18, Southampton)..."
+                aria-label="Search by UK postcode, town or city"
+                className="w-full min-h-[44px] bg-zinc-900 border border-zinc-800 focus:border-orange-500 rounded-xl pl-9 pr-20 text-xs sm:text-sm text-white placeholder-zinc-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 transition-colors"
+              />
 
-              {/* Status Pill */}
-              <div className="flex items-center space-x-2 text-xs bg-slate-900/90 border border-slate-800 rounded-full px-3 py-1.5 shadow-inner">
-                <Radio
-                  className={`w-3.5 h-3.5 ${
-                    isChecking
-                      ? 'text-amber-400 animate-spin'
-                      : lastCheckStatus === 'error'
-                      ? 'text-rose-500'
-                      : 'text-emerald-400 animate-pulse'
-                  }`}
-                />
-                <span className="font-medium text-slate-200 hidden sm:inline">
-                  {isChecking
-                    ? 'Checking...'
-                    : lastCheckStatus === 'error'
-                    ? 'Source Error'
-                    : 'Active'}
-                </span>
-                <span className="text-slate-600 hidden sm:inline">|</span>
-                <span className="text-slate-300">
-                  Last checked: <strong className="text-white font-semibold">{formatRelativeTime(lastCheckedAt)}</strong>
-                </span>
-                {lastCheckError && (
-                  <span title={lastCheckError} className="text-rose-400 flex items-center gap-1 cursor-help">
-                    <AlertCircle className="w-3.5 h-3.5" />
-                  </span>
+              <div className="absolute right-1 flex items-center gap-0.5">
+                {isGeocoding && (
+                  <Loader2
+                    className="w-3.5 h-3.5 text-orange-400 animate-spin mr-1"
+                    aria-label="Searching location"
+                  />
                 )}
-              </div>
-
-              {/* One-click Demo Mode vs Live Mode switch */}
-              <button
-                type="button"
-                onClick={onToggleMockMode}
-                title={
-                  mockMode
-                    ? 'Currently in Demo Mode using sample jobs. Click to switch to Live Mode.'
-                    : 'Currently in Live Mode polling your configured endpoint. Click to switch to Demo Mode.'
-                }
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                  mockMode
-                    ? 'bg-amber-500/15 text-amber-400 border-amber-500/40 hover:bg-amber-500/25'
-                    : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/25'
-                }`}
-              >
-                {mockMode ? (
-                  <>
-                    <ToggleLeft className="w-4 h-4" />
-                    <span>Demo Mode</span>
-                  </>
-                ) : (
-                  <>
-                    <ToggleRight className="w-4 h-4" />
-                    <span>Live Mode</span>
-                  </>
+                {searchInput && (
+                  <button
+                    type="button"
+                    onClick={handleClearLocation}
+                    aria-label="Clear location search"
+                    className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 )}
-              </button>
-            </div>
-
-            {/* Tidy Right Action Area: Theme Toggle, Sound Toggle, Check Now */}
-            <div className="flex items-center space-x-2">
-              {installPrompt && (
                 <button
                   type="button"
-                  onClick={onInstallApp}
-                  className="hidden lg:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-amber-400 hover:bg-slate-700 border border-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+                  onClick={handleUseMyLocation}
+                  disabled={isLocating}
+                  title="Use my location"
+                  aria-label="Use my location"
+                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-orange-400 hover:bg-orange-500/15 hover:text-orange-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 transition-colors cursor-pointer"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  Install App
+                  {isLocating ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <LocateFixed className="w-4 h-4" />
+                  )}
                 </button>
-              )}
-
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                aria-label={theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme'}
-                title={theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme'}
-                className="p-2 rounded-lg border bg-slate-900 border-slate-800 text-slate-300 hover:text-amber-400 hover:border-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
-              >
-                {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={onToggleSound}
-                aria-label={soundEnabled ? 'Mute alert chime' : 'Enable alert chime'}
-                title={soundEnabled ? 'Sound alerts ON (click to mute)' : 'Sound alerts MUTED'}
-                className={`p-2 rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                  soundEnabled
-                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-400 hover:bg-amber-500/20'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={onCheckNow}
-                disabled={isChecking}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-md shadow-orange-500/20 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isChecking ? 'animate-spin' : ''}`} />
-                <span>{isChecking ? 'Checking...' : 'Check Now'}</span>
-              </button>
+              </div>
             </div>
+
+            {/* Friendly Geolocation fallback message */}
+            {geoMessage && (
+              <div
+                role="status"
+                className="absolute left-0 right-0 mt-1 z-50 px-3 py-1.5 rounded-lg bg-zinc-900 border border-amber-500/40 text-[11px] text-amber-200 shadow-lg"
+              >
+                {geoMessage}
+              </div>
+            )}
+
+            {/* UK Postcode & Town Autocomplete Suggestions */}
+            {showSuggestions && suggestions.length > 0 && (
+              <div
+                role="listbox"
+                aria-label="UK location suggestions"
+                className="absolute left-0 right-0 mt-1.5 z-50 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl overflow-hidden max-h-60 overflow-y-auto"
+              >
+                {suggestions.map((item) => (
+                  <button
+                    key={`${item.postcodeOrArea}-${item.town}`}
+                    type="button"
+                    role="option"
+                    onClick={() => handleSelectSuggestion(item)}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-left text-xs hover:bg-zinc-800 focus-visible:bg-zinc-800 focus-visible:outline-none flex items-center justify-between border-b border-zinc-800/60 last:border-0 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 font-semibold text-zinc-100 truncate">
+                      <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+                      <span className="truncate">
+                        {item.town}
+                        {item.county ? `, ${item.county}` : ''}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[11px] text-orange-400 font-bold ml-2 shrink-0">
+                      {item.postcodeOrArea}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
-          {/* Desktop Tab Navigation */}
-          <nav
-            aria-label="Main Navigation"
-            className="hidden md:flex space-x-1 border-t border-slate-800/60 pt-2 pb-1 overflow-x-auto no-scrollbar"
-          >
+          {/* Saved Searches Dropdown next to the search box */}
+          <div ref={savedDropdownRef} className="relative shrink-0">
             <button
               type="button"
-              onClick={() => setCurrentTab('dashboard')}
-              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                currentTab === 'dashboard'
-                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-900'
+              onClick={() => setIsSavedDropdownOpen((prev) => !prev)}
+              aria-label="Saved searches"
+              aria-expanded={isSavedDropdownOpen}
+              className={`min-h-[44px] px-2.5 sm:px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer whitespace-nowrap shrink-0 ${
+                isSavedDropdownOpen
+                  ? 'bg-orange-500/15 border-orange-500 text-orange-300'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:border-zinc-700 hover:text-white'
               }`}
             >
-              <LayoutDashboard className="w-4 h-4" />
-              <span>Dashboard ({countryCfg.code})</span>
-              <span
-                className={`px-1.5 py-0.2 rounded-full text-[10px] ${
-                  currentTab === 'dashboard'
-                    ? 'bg-amber-500 text-slate-950 font-bold'
-                    : 'bg-slate-800 text-slate-300'
-                }`}
-              >
-                {activeCount}
+              <Bookmark className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+              <span className="hidden md:inline">Saved</span>
+              <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                ({savedSearches.length})
               </span>
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => setCurrentTab('favourites')}
-              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                currentTab === 'favourites'
-                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-900'
-              }`}
-            >
-              <Heart className="w-4 h-4" />
-              <span>Favourites & Applied</span>
-              {favouritesCount > 0 && (
-                <span
-                  className={`px-1.5 py-0.2 rounded-full text-[10px] ${
-                    currentTab === 'favourites'
-                      ? 'bg-amber-500 text-slate-950 font-bold'
-                      : 'bg-slate-800 text-slate-300'
-                  }`}
-                >
-                  {favouritesCount}
-                </span>
-              )}
-            </button>
+            {isSavedDropdownOpen && (
+              <div className="absolute right-0 mt-1.5 w-72 sm:w-80 z-50 bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl p-2 space-y-1.5">
+                {/* "Save this search" option */}
+                {!isCreatingSearch ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const suggested =
+                        filters.locationQuery.trim() ||
+                        filters.keyword.trim() ||
+                        `UK (${filters.radiusMiles} mi)`;
+                      setNewSearchName(suggested);
+                      setIsCreatingSearch(true);
+                    }}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/30 text-orange-300 text-xs font-bold flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4 text-orange-400 shrink-0" />
+                    <span>Save this search</span>
+                  </button>
+                ) : (
+                  <form
+                    onSubmit={handleConfirmSaveSearch}
+                    className="p-2 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2"
+                  >
+                    <label
+                      htmlFor="save-search-name-input"
+                      className="block text-[11px] font-bold text-zinc-300"
+                    >
+                      Name this search
+                    </label>
+                    <input
+                      id="save-search-name-input"
+                      type="text"
+                      value={newSearchName}
+                      onChange={(e) => setNewSearchName(e.target.value)}
+                      placeholder="e.g. Tilbury Night Shift"
+                      autoFocus
+                      className="w-full min-h-[38px] bg-zinc-900 border border-zinc-800 focus:border-orange-500 rounded-lg px-2.5 text-xs text-white focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsCreatingSearch(false)}
+                        className="px-2.5 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-zinc-950 font-extrabold text-xs cursor-pointer"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </form>
+                )}
 
-            <button
-              type="button"
-              onClick={() => setCurrentTab('saved')}
-              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                currentTab === 'saved'
-                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-900'
-              }`}
-            >
-              <BookmarkCheck className="w-4 h-4" />
-              <span>Saved Searches</span>
-              {savedSearchesCount > 0 && (
-                <span
-                  className={`px-1.5 py-0.2 rounded-full text-[10px] ${
-                    currentTab === 'saved'
-                      ? 'bg-amber-500 text-slate-950 font-bold'
-                      : 'bg-slate-800 text-slate-300'
-                  }`}
-                >
-                  {savedSearchesCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setCurrentTab('history')}
-              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                currentTab === 'history'
-                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-900'
-              }`}
-            >
-              <History className="w-4 h-4" />
-              <span>History Archive</span>
-              <span
-                className={`px-1.5 py-0.2 rounded-full text-[10px] ${
-                  currentTab === 'history'
-                    ? 'bg-amber-500 text-slate-950 font-bold'
-                    : 'bg-slate-800 text-slate-300'
-                }`}
-              >
-                {totalHistoryCount}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setCurrentTab('settings')}
-              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                currentTab === 'settings'
-                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-900'
-              }`}
-            >
-              <Sliders className="w-4 h-4" />
-              <span>Settings & Telegram</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setCurrentTab('guide')}
-              className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                currentTab === 'guide'
-                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-900'
-              }`}
-            >
-              <Code2 className="w-4 h-4" />
-              <span>DevTools API Guide</span>
-            </button>
-          </nav>
+                <div className="border-t border-zinc-800/80 pt-1 max-h-60 overflow-y-auto space-y-1">
+                  {savedSearches.length === 0 ? (
+                    <p className="text-xs text-zinc-400 px-3 py-3 text-center">
+                      No saved searches yet.
+                    </p>
+                  ) : (
+                    savedSearches.map((s) => (
+                      <div
+                        key={s.id}
+                        className="flex items-center justify-between gap-1 rounded-xl hover:bg-zinc-800/80 pr-1"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onApplySavedSearch(s);
+                            setIsSavedDropdownOpen(false);
+                          }}
+                          className="flex-1 min-h-[44px] px-3 py-2 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 rounded-xl"
+                        >
+                          <div className="text-xs font-bold text-zinc-100 truncate">
+                            {s.name}
+                          </div>
+                          <div className="text-[11px] text-zinc-400 truncate">
+                            {s.filters.locationQuery || 'All UK'} ·{' '}
+                            {s.filters.radiusMiles} mi
+                            {s.filters.minPay > 0
+                              ? ` · £${s.filters.minPay.toFixed(2)}+`
+                              : ''}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteSavedSearch(s.id)}
+                          aria-label={`Delete saved search ${s.name}`}
+                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-red-400 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
-      </header>
 
-      {/* Mobile Bottom Navigation Bar */}
-      <nav
-        aria-label="Mobile Bottom Navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-slate-950/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-5 px-1 py-1"
-      >
+        {/* 3. One Settings Icon */}
         <button
           type="button"
-          onClick={() => setCurrentTab('dashboard')}
-          className={`flex flex-col items-center justify-center min-h-[52px] rounded-xl text-[11px] font-semibold transition-colors ${
-            currentTab === 'dashboard' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
+          onClick={onToggleSettings}
+          aria-label="Settings"
+          aria-pressed={isSettingsOpen}
+          className={`min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 shrink-0 cursor-pointer ${
+            isSettingsOpen
+              ? 'bg-orange-500 text-zinc-950 border-orange-500'
+              : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white hover:border-zinc-700'
           }`}
         >
-          <LayoutDashboard className="w-4 h-4 mb-0.5" />
-          <span>Jobs ({activeCount})</span>
+          <Settings className="w-4 h-4" />
         </button>
-
-        <button
-          type="button"
-          onClick={() => setCurrentTab('favourites')}
-          className={`flex flex-col items-center justify-center min-h-[52px] rounded-xl text-[11px] font-semibold transition-colors ${
-            currentTab === 'favourites' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
-          }`}
-        >
-          <Heart className="w-4 h-4 mb-0.5" />
-          <span>Saved ({favouritesCount})</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setCurrentTab('saved')}
-          className={`flex flex-col items-center justify-center min-h-[52px] rounded-xl text-[11px] font-semibold transition-colors ${
-            currentTab === 'saved' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
-          }`}
-        >
-          <BookmarkCheck className="w-4 h-4 mb-0.5" />
-          <span>Alerts</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setCurrentTab('history')}
-          className={`flex flex-col items-center justify-center min-h-[52px] rounded-xl text-[11px] font-semibold transition-colors ${
-            currentTab === 'history' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
-          }`}
-        >
-          <History className="w-4 h-4 mb-0.5" />
-          <span>History</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setCurrentTab('settings')}
-          className={`flex flex-col items-center justify-center min-h-[52px] rounded-xl text-[11px] font-semibold transition-colors ${
-            currentTab === 'settings' ? 'text-amber-400 bg-amber-500/10' : 'text-slate-400'
-          }`}
-        >
-          <Sliders className="w-4 h-4 mb-0.5" />
-          <span>Settings</span>
-        </button>
-      </nav>
-    </>
+      </div>
+    </header>
   );
 };

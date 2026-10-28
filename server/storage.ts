@@ -5,278 +5,329 @@
 
 import fs from 'fs';
 import path from 'path';
-import { Job, AppSettings, SavedSearch, CountryCode } from '../src/types/job';
-import { COUNTRIES_CONFIG, getCountryConfig } from '../src/config/countries';
+import {
+  AppSettings,
+  BulkManualImportInput,
+  Job,
+  JobUserStatus,
+  ManualImportInput,
+  SavedSearch,
+  TrackedJobStatusMap,
+} from '../src/types/job';
+import {
+  DEFAULT_UK_SAVED_SEARCHES,
+  INITIAL_UK_JOBS,
+} from '../src/config/ukData';
+import {
+  parseBulkManualJobs,
+  parseManualJobInput,
+} from '../src/utils/jobMapper';
+import { updateTrackedStatusMap } from '../src/utils/filterJobs';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const JOBS_BY_COUNTRY_FILE = path.join(DATA_DIR, 'jobs_by_country.json');
-const SETTINGS_FILE = path.join(DATA_DIR, 'settings_v2.json');
-const SEARCHES_FILE = path.join(DATA_DIR, 'saved_searches_v2.json');
-const ALERTED_IDS_FILE = path.join(DATA_DIR, 'alerted_ids.json');
-
-function buildInitialJobsMap(): Record<CountryCode, Job[]> {
-  const map: Record<CountryCode, Job[]> = { GB: [], US: [], IN: [] };
-  for (const c of COUNTRIES_CONFIG) {
-    map[c.code] = c.sampleJobs.map(j => ({ ...j }));
-  }
-  return map;
-}
-
-function buildInitialSearches(): SavedSearch[] {
-  const all: SavedSearch[] = [];
-  for (const c of COUNTRIES_CONFIG) {
-    all.push(...c.defaultSavedSearches.map(s => ({ ...s })));
-  }
-  return all;
-}
-
-const DEFAULT_HEADERS = {
-  'User-Agent': 'WarehouseWatch-Bot/2.0 (Polite Job Monitor; Respects Rate Limits)',
-  'Accept': 'application/json, text/plain, */*',
-};
-
-const DEFAULT_SETTINGS: AppSettings = {
-  selectedCountry: 'GB',
-  mockMode: true,
-  sourceUrl: getCountryConfig('GB').jobsSourceUrl,
-  customHeaders: { ...DEFAULT_HEADERS },
-  countryEndpoints: {
-    GB: {
-      sourceUrl: getCountryConfig('GB').jobsSourceUrl,
-      customHeaders: { ...DEFAULT_HEADERS },
-    },
-    US: {
-      sourceUrl: getCountryConfig('US').jobsSourceUrl,
-      customHeaders: { ...DEFAULT_HEADERS },
-    },
-    IN: {
-      sourceUrl: getCountryConfig('IN').jobsSourceUrl,
-      customHeaders: { ...DEFAULT_HEADERS },
-    },
-  },
-  checkIntervalMinutes: 10,
-  telegramBotToken: '',
-  telegramChatId: '',
-  telegramAlertsEnabled: false,
-  browserPushEnabled: true,
-  soundEnabled: true,
-  quietHours: {
-    enabled: true,
-    startTime: '22:00',
-    endTime: '07:00',
-  },
-  lastCheckedAt: new Date(Date.now() - 1000 * 60 * 2).toISOString(),
-  lastCheckStatus: 'success',
-  autoCheckEnabled: true,
-  theme: 'dark',
-};
+const DATA_DIR = path.join(process.cwd(), 'data');
+const JOBS_FILE = path.join(DATA_DIR, 'uk_jobs_v4.json');
+const TRACKED_STATUS_FILE = path.join(DATA_DIR, 'uk_tracked_statuses_v4.json');
+const SETTINGS_FILE = path.join(DATA_DIR, 'uk_settings_v4.json');
+const SAVED_SEARCHES_FILE = path.join(DATA_DIR, 'uk_saved_searches_v4.json');
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
-    try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    } catch (e) {
-      console.warn('Could not create data dir, using memory', e);
-    }
+    fs.mkdirSync(DATA_DIR, { recursive: true });
   }
 }
 
-let inMemoryJobsByCountry: Record<CountryCode, Job[]> = buildInitialJobsMap();
-let inMemorySettings: AppSettings = { ...DEFAULT_SETTINGS };
-let inMemorySearches: SavedSearch[] = buildInitialSearches();
-let inMemoryAlertedIds: Set<string> = new Set();
+export const DEFAULT_SETTINGS: AppSettings = {
+  defaultPostcode: 'RM18',
+  mockMode: true,
+  autoRefreshEnabled: true,
+  refreshIntervalSeconds: 10,
+  soundEnabled: true,
+  browserPushEnabled: true,
+  telegramAlertsEnabled: false,
+  telegramBotToken: '',
+  telegramChatId: '',
+  quietHours: {
+    enabled: false,
+    startTime: '22:00',
+    endTime: '07:00',
+  },
+  lastCheckedAt: new Date().toISOString(),
+};
 
-export function loadAllJobsByCountry(): Record<CountryCode, Job[]> {
+export function maskSecretToken(token?: string): string {
+  if (!token || !token.trim()) return '';
+  const trimmed = token.trim();
+  if (trimmed.length <= 8) return '••••••••';
+  return `${trimmed.slice(0, 4)}••••••••${trimmed.slice(-4)}`;
+}
+
+export function getStoredJobs(): Job[] {
   ensureDataDir();
+  if (!fs.existsSync(JOBS_FILE)) {
+    saveStoredJobs(INITIAL_UK_JOBS);
+    return INITIAL_UK_JOBS;
+  }
   try {
-    if (fs.existsSync(JOBS_BY_COUNTRY_FILE)) {
-      const content = fs.readFileSync(JOBS_BY_COUNTRY_FILE, 'utf-8');
-      const parsed = JSON.parse(content);
-      if (parsed && typeof parsed === 'object') {
-        for (const c of COUNTRIES_CONFIG) {
-          if (!Array.isArray(parsed[c.code]) || parsed[c.code].length === 0) {
-            parsed[c.code] = c.sampleJobs.map(j => ({ ...j }));
-          }
-        }
-        inMemoryJobsByCountry = parsed;
-        return inMemoryJobsByCountry;
-      }
+    const raw = fs.readFileSync(JOBS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed;
     }
-    saveAllJobsByCountry(inMemoryJobsByCountry);
-    return inMemoryJobsByCountry;
-  } catch (err) {
-    console.error('Error loading jobs by country from disk, using fallback', err);
-    return inMemoryJobsByCountry;
+    saveStoredJobs(INITIAL_UK_JOBS);
+    return INITIAL_UK_JOBS;
+  } catch {
+    return INITIAL_UK_JOBS;
   }
 }
 
-export function saveAllJobsByCountry(map: Record<CountryCode, Job[]>): void {
-  inMemoryJobsByCountry = map;
+export function saveStoredJobs(jobs: Job[]): void {
   ensureDataDir();
-  try {
-    fs.writeFileSync(JOBS_BY_COUNTRY_FILE, JSON.stringify(map, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('Failed to write jobs by country to disk', err);
-  }
-}
-
-export function loadJobs(countryCode?: CountryCode): Job[] {
-  const all = loadAllJobsByCountry();
-  const code = countryCode || loadSettings().selectedCountry || 'GB';
-  return all[code] || all.GB;
-}
-
-export function saveJobs(jobs: Job[], countryCode?: CountryCode): void {
-  const all = loadAllJobsByCountry();
-  const code = countryCode || loadSettings().selectedCountry || 'GB';
-  all[code] = jobs;
-  saveAllJobsByCountry(all);
-}
-
-export function loadSettings(): AppSettings {
-  ensureDataDir();
-  try {
-    if (fs.existsSync(SETTINGS_FILE)) {
-      const content = fs.readFileSync(SETTINGS_FILE, 'utf-8');
-      const parsed = JSON.parse(content);
-      inMemorySettings = {
-        ...DEFAULT_SETTINGS,
-        ...parsed,
-        countryEndpoints: {
-          ...DEFAULT_SETTINGS.countryEndpoints,
-          ...(parsed.countryEndpoints || {}),
-        },
-        quietHours: {
-          ...DEFAULT_SETTINGS.quietHours,
-          ...(parsed.quietHours || {}),
-        },
-      };
-      return inMemorySettings;
-    }
-    saveSettings(DEFAULT_SETTINGS);
-    return inMemorySettings;
-  } catch (err) {
-    console.error('Error loading settings from disk, using fallback', err);
-    return inMemorySettings;
-  }
+  fs.writeFileSync(JOBS_FILE, JSON.stringify(jobs, null, 2), 'utf-8');
 }
 
 /**
- * Returns settings safe for client responses (masks Telegram bot token)
+ * Lightweight tracked job status map: stores ONLY { [jobId]: 'opened' | 'applied' | 'skip' | 'favourite' }
  */
-export function getSanitizedClientSettings(): AppSettings {
-  const raw = loadSettings();
-  const token = raw.telegramBotToken || '';
-  const hasToken = token.trim().length > 0;
-  const masked = hasToken
-    ? `••••••••${token.trim().slice(-4)}`
-    : '';
+export function getTrackedStatuses(): TrackedJobStatusMap {
+  ensureDataDir();
+  if (!fs.existsSync(TRACKED_STATUS_FILE)) {
+    return {};
+  }
+  try {
+    const raw = fs.readFileSync(TRACKED_STATUS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
+export function saveTrackedStatuses(map: TrackedJobStatusMap): TrackedJobStatusMap {
+  ensureDataDir();
+  fs.writeFileSync(TRACKED_STATUS_FILE, JSON.stringify(map, null, 2), 'utf-8');
+  return map;
+}
+
+export function updateJobUserStatus(
+  jobId: string,
+  userStatus: JobUserStatus
+): TrackedJobStatusMap {
+  const current = getTrackedStatuses();
+  const next = updateTrackedStatusMap(current, jobId, userStatus);
+  saveTrackedStatuses(next);
+  return next;
+}
+
+export function addManualJobToStorage(input: ManualImportInput): {
+  job: Job;
+  trackedStatuses: TrackedJobStatusMap;
+} {
+  const newJob = parseManualJobInput(input);
+  const existing = getStoredJobs();
+  const filtered = existing.filter((j) => j.id !== newJob.id);
+  const updated = [newJob, ...filtered];
+  saveStoredJobs(updated);
+
+  let trackedStatuses = getTrackedStatuses();
+  if (input.userStatus && input.userStatus !== 'none') {
+    trackedStatuses = updateJobUserStatus(newJob.id, input.userStatus);
+  }
+  return { job: newJob, trackedStatuses };
+}
+
+export function addBulkManualJobsToStorage(input: BulkManualImportInput): {
+  addedJobs: Job[];
+  trackedStatuses: TrackedJobStatusMap;
+} {
+  const newJobs = parseBulkManualJobs(input);
+  if (newJobs.length === 0) {
+    return { addedJobs: [], trackedStatuses: getTrackedStatuses() };
+  }
+  const existing = getStoredJobs();
+  const newIds = new Set(newJobs.map((j) => j.id));
+  const filtered = existing.filter((j) => !newIds.has(j.id));
+  const updated = [...newJobs, ...filtered];
+  saveStoredJobs(updated);
+
+  let trackedStatuses = getTrackedStatuses();
+  if (input.userStatus && input.userStatus !== 'none') {
+    for (const j of newJobs) {
+      trackedStatuses = updateTrackedStatusMap(
+        trackedStatuses,
+        j.id,
+        input.userStatus
+      );
+    }
+    saveTrackedStatuses(trackedStatuses);
+  }
+  return { addedJobs: newJobs, trackedStatuses };
+}
+
+export function getSettings(): AppSettings {
+  ensureDataDir();
+  if (!fs.existsSync(SETTINGS_FILE)) {
+    fs.writeFileSync(
+      SETTINGS_FILE,
+      JSON.stringify(DEFAULT_SETTINGS, null, 2),
+      'utf-8'
+    );
+    return DEFAULT_SETTINGS;
+  }
+  try {
+    const raw = fs.readFileSync(SETTINGS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      defaultPostcode: parsed.defaultPostcode ?? DEFAULT_SETTINGS.defaultPostcode,
+      refreshIntervalSeconds: 10,
+      quietHours: {
+        ...DEFAULT_SETTINGS.quietHours,
+        ...(parsed.quietHours || {}),
+      },
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export function getSanitizedClientSettings(): AppSettings {
+  const full = getSettings();
+  const hasToken = Boolean(
+    full.telegramBotToken && full.telegramBotToken.trim().length > 0
+  );
   return {
-    ...raw,
-    telegramBotToken: '', // Never expose secret token to client
-    telegramBotTokenMasked: masked,
+    ...full,
+    telegramBotToken: '',
+    telegramBotTokenMasked: maskSecretToken(full.telegramBotToken),
     hasTelegramToken: hasToken,
   };
 }
 
-export function saveSettings(incoming: Partial<AppSettings>): AppSettings {
-  const current = loadSettings();
-  const safeInterval = Math.max(5, Number(incoming.checkIntervalMinutes ?? current.checkIntervalMinutes) || 10);
+export function saveSettings(partial: Partial<AppSettings>): AppSettings {
+  ensureDataDir();
+  const current = getSettings();
 
-  // Preserve backend telegramBotToken if client sent masked or empty string without explicit clear
   let nextToken = current.telegramBotToken || '';
-  if (typeof incoming.telegramBotToken === 'string') {
-    const trimmed = incoming.telegramBotToken.trim();
-    if (trimmed === '__CLEAR__') {
+  if (typeof partial.telegramBotToken === 'string') {
+    const candidate = partial.telegramBotToken.trim();
+    if (candidate === '__CLEAR__') {
       nextToken = '';
-    } else if (trimmed.length > 0 && !trimmed.startsWith('••••')) {
-      nextToken = trimmed;
+    } else if (candidate.length > 0 && !candidate.includes('••••')) {
+      nextToken = candidate;
     }
   }
 
-  const nextCountry: CountryCode = (incoming.selectedCountry as CountryCode) || current.selectedCountry || 'GB';
-  const nextEndpoints = {
-    ...current.countryEndpoints,
-    ...(incoming.countryEndpoints || {}),
-  };
-
-  inMemorySettings = {
+  const updated: AppSettings = {
     ...current,
-    ...incoming,
-    selectedCountry: nextCountry,
-    countryEndpoints: nextEndpoints,
-    sourceUrl: nextEndpoints[nextCountry]?.sourceUrl || current.sourceUrl,
-    customHeaders: nextEndpoints[nextCountry]?.customHeaders || current.customHeaders,
-    checkIntervalMinutes: safeInterval,
+    ...partial,
+    refreshIntervalSeconds: 10,
     telegramBotToken: nextToken,
+    quietHours: partial.quietHours
+      ? { ...current.quietHours, ...partial.quietHours }
+      : current.quietHours,
   };
 
-  ensureDataDir();
-  try {
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(inMemorySettings, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('Failed to write settings to disk', err);
-  }
-  return inMemorySettings;
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(updated, null, 2), 'utf-8');
+  return updated;
 }
 
-export function loadSavedSearches(countryCode?: CountryCode): SavedSearch[] {
+export function getSavedSearches(): SavedSearch[] {
   ensureDataDir();
+  if (!fs.existsSync(SAVED_SEARCHES_FILE)) {
+    saveSavedSearches(DEFAULT_UK_SAVED_SEARCHES);
+    return DEFAULT_UK_SAVED_SEARCHES;
+  }
   try {
-    if (fs.existsSync(SEARCHES_FILE)) {
-      const content = fs.readFileSync(SEARCHES_FILE, 'utf-8');
-      const parsed = JSON.parse(content);
-      if (Array.isArray(parsed)) {
-        inMemorySearches = parsed;
-      }
-    } else {
-      saveSavedSearches(inMemorySearches);
+    const raw = fs.readFileSync(SAVED_SEARCHES_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed;
     }
-  } catch (err) {
-    console.error('Error loading saved searches from disk', err);
-  }
-  if (countryCode) {
-    return inMemorySearches.filter(s => (s.countryCode || 'GB') === countryCode);
-  }
-  return inMemorySearches;
-}
-
-export function saveSavedSearches(searches: SavedSearch[]): void {
-  inMemorySearches = searches;
-  ensureDataDir();
-  try {
-    fs.writeFileSync(SEARCHES_FILE, JSON.stringify(searches, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('Failed to write saved searches to disk', err);
+    return DEFAULT_UK_SAVED_SEARCHES;
+  } catch {
+    return DEFAULT_UK_SAVED_SEARCHES;
   }
 }
 
-export function loadAlertedJobIds(): Set<string> {
+export function saveSavedSearches(searches: SavedSearch[]): SavedSearch[] {
   ensureDataDir();
-  try {
-    if (fs.existsSync(ALERTED_IDS_FILE)) {
-      const arr = JSON.parse(fs.readFileSync(ALERTED_IDS_FILE, 'utf-8'));
-      if (Array.isArray(arr)) {
-        inMemoryAlertedIds = new Set(arr);
+  fs.writeFileSync(
+    SAVED_SEARCHES_FILE,
+    JSON.stringify(searches, null, 2),
+    'utf-8'
+  );
+  return searches;
+}
+
+export interface BackupPayload {
+  version: number;
+  exportedAt: string;
+  settings: Partial<AppSettings>;
+  savedSearches: SavedSearch[];
+  trackedStatuses: TrackedJobStatusMap;
+}
+
+export function exportUserDataBackup(): BackupPayload {
+  return {
+    version: 4,
+    exportedAt: new Date().toISOString(),
+    settings: getSanitizedClientSettings(),
+    savedSearches: getSavedSearches(),
+    trackedStatuses: getTrackedStatuses(),
+  };
+}
+
+export function importUserDataBackup(payload: Partial<BackupPayload> & { jobStatuses?: Record<string, JobUserStatus> }): {
+  restoredSearches: number;
+  restoredStatuses: number;
+} {
+  let restoredSearches = 0;
+  let restoredStatuses = 0;
+
+  if (payload.settings) {
+    const { telegramBotToken, telegramBotTokenMasked, ...safeSettings } =
+      payload.settings;
+    saveSettings(safeSettings);
+  }
+
+  if (Array.isArray(payload.savedSearches)) {
+    saveSavedSearches(payload.savedSearches);
+    restoredSearches = payload.savedSearches.length;
+  }
+
+  const incomingStatuses = payload.trackedStatuses || payload.jobStatuses;
+  if (incomingStatuses && typeof incomingStatuses === 'object') {
+    let map = getTrackedStatuses();
+    for (const [id, st] of Object.entries(incomingStatuses)) {
+      if (st && st !== 'none') {
+        map = updateTrackedStatusMap(map, id, st);
+        restoredStatuses++;
       }
     }
-  } catch {
-    // fallback to inMemoryAlertedIds
+    saveTrackedStatuses(map);
   }
-  return inMemoryAlertedIds;
+
+  return { restoredSearches, restoredStatuses };
 }
 
-export function recordAlertedJobIds(ids: string[]): void {
-  const set = loadAlertedJobIds();
-  for (const id of ids) {
-    set.add(id);
-  }
-  inMemoryAlertedIds = set;
-  ensureDataDir();
-  try {
-    fs.writeFileSync(ALERTED_IDS_FILE, JSON.stringify(Array.from(set)), 'utf-8');
-  } catch {
-    // ignore disk error
-  }
+export function clearAllUserData(): {
+  jobs: Job[];
+  trackedStatuses: TrackedJobStatusMap;
+  savedSearches: SavedSearch[];
+  settings: AppSettings;
+} {
+  saveStoredJobs(INITIAL_UK_JOBS);
+  saveTrackedStatuses({});
+  saveSavedSearches(DEFAULT_UK_SAVED_SEARCHES);
+  saveSettings({
+    ...DEFAULT_SETTINGS,
+    lastCheckedAt: new Date().toISOString(),
+  });
+  return {
+    jobs: INITIAL_UK_JOBS,
+    trackedStatuses: {},
+    savedSearches: DEFAULT_UK_SAVED_SEARCHES,
+    settings: getSanitizedClientSettings(),
+  };
 }
